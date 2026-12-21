@@ -31,13 +31,82 @@ app.use('/api', (req, res, next) => {
 const stockRoutes = require('./routes/stockRoutes');
 const packagingPanelRoutes = require('./routes/packagingPanelRoutes');
 
-// Routes
-app.use('/api/super-admin', authRoutes); // login routes stay open
-
 // Health check route
 app.get('/api/health', (req, res) => {
-    res.json({ success: true, message: 'Server is healthy' });
+    res.json({ success: true, message: 'Server is healthy', dbConnected: mongoose.connection.readyState === 1 });
 });
+
+// Database connection helper (cached so Vercel serverless requests wait for MongoDB)
+let dbPromise = null;
+let startupTasksStarted = false;
+
+const runStartupTasks = () => {
+    if (startupTasksStarted) return;
+    startupTasksStarted = true;
+
+    require('./utils/finance').backfillSalePayments()
+        .catch(err => console.error('Finance backfill failed:', err.message));
+
+    // Seed Super Admin if it doesn't exist
+    const adminEmail = process.env.SUPER_ADMIN_EMAIL;
+    const adminPassword = process.env.SUPER_ADMIN_PASSWORD;
+
+    if (adminEmail && adminPassword) {
+        User.findOne({ email: adminEmail }).then(async (adminExists) => {
+            if (!adminExists) {
+                console.log('Super Admin not found. Creating one...');
+                const salt = await bcrypt.genSalt(10);
+                const hashedPassword = await bcrypt.hash(adminPassword, salt);
+
+                await User.create({
+                    email: adminEmail,
+                    password: hashedPassword,
+                    role: 'super_admin'
+                });
+                console.log('Super Admin created successfully!');
+            } else {
+                console.log('Super Admin already exists.');
+            }
+        }).catch(err => console.error('Super Admin seed failed:', err.message));
+    }
+};
+
+const connectDB = async () => {
+    if (mongoose.connection.readyState === 1) return mongoose.connection;
+    if (!process.env.MONGO_URI) {
+        throw new Error('MONGO_URI is not configured');
+    }
+    if (!dbPromise) {
+        dbPromise = mongoose.connect(process.env.MONGO_URI).then((conn) => {
+            console.log('Connected to MongoDB');
+            runStartupTasks();
+            return conn;
+        }).catch((error) => {
+            console.error('MongoDB connection error:', error);
+            throw error;
+        }).finally(() => {
+            dbPromise = null;
+        });
+    }
+    return dbPromise;
+};
+
+// Wait for MongoDB before serving any API route (avoids cold-start buffering timeouts on Vercel)
+app.use('/api', async (req, res, next) => {
+    try {
+        await connectDB();
+        next();
+    } catch (error) {
+        res.status(503).json({
+            success: false,
+            message: 'Database connection unavailable',
+            error: error.message
+        });
+    }
+});
+
+// Routes
+app.use('/api/super-admin', authRoutes); // login routes stay open
 
 // Everything below needs a logged-in panel (super admin / store / packaging)
 app.use('/api', protect);
@@ -59,37 +128,8 @@ app.use('/api/team', require('./routes/teamRoutes'));
 app.use('/api/drivers', require('./routes/driverRoutes'));
 app.use('/api/audit', require('./routes/auditRoutes'));
 
-// Database connection and Super Admin Seeding
-mongoose.connect(process.env.MONGO_URI).then(async () => {
-    console.log('Connected to MongoDB');
-    await require('./utils/finance').backfillSalePayments()
-        .catch(err => console.error('Finance backfill failed:', err.message));
-    
-    // Seed Super Admin if it doesn't exist
-    const adminEmail = process.env.SUPER_ADMIN_EMAIL;
-    const adminPassword = process.env.SUPER_ADMIN_PASSWORD;
-
-    if (adminEmail && adminPassword) {
-        const adminExists = await User.findOne({ email: adminEmail });
-        if (!adminExists) {
-            console.log('Super Admin not found. Creating one...');
-            const salt = await bcrypt.genSalt(10);
-            const hashedPassword = await bcrypt.hash(adminPassword, salt);
-            
-            await User.create({
-                email: adminEmail,
-                password: hashedPassword,
-                role: 'super_admin'
-            });
-            console.log('Super Admin created successfully!');
-        } else {
-            console.log('Super Admin already exists.');
-        }
-    }
-
-}).catch((error) => {
-    console.error('MongoDB connection error:', error);
-});
+// Start connecting immediately on load; requests safely await the same promise above
+connectDB().catch(() => {});
 
 // Local: start the server. On Vercel the exported app is used instead.
 if (require.main === module) {

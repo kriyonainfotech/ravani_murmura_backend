@@ -60,6 +60,7 @@ exports.getPanels = async (req, res) => {
     const panels = await PackagingPanel.find().select('-password').sort({ createdAt: -1 });
     res.status(200).json(panels);
   } catch (error) {
+    console.error('Error fetching packaging panels:', error);
     res.status(500).json({ message: 'Error fetching packaging panels', error: error.message });
   }
 };
