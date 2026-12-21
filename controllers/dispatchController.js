@@ -1,6 +1,7 @@
 const PackagingDispatch = require('../models/PackagingDispatch');
 const ReadyStock = require('../models/ReadyStock');
 const ShopStock = require('../models/ShopStock');
+const Sale = require('../models/Sale');
 const { buildSplit, splitSummary, recordLoss, removeLoss } = require('../utils/lossLedger');
 const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-8;
 const ownsPendingStock = (dispatch, stock) => !!stock &&
@@ -396,9 +397,18 @@ exports.deleteDispatch = async (req, res) => {
     const dispatch = await PackagingDispatch.findById(req.params.id);
     if (!dispatch) return res.status(404).json({ message: 'Dispatch not found' });
     const shop = await ShopStock.findOne({ dispatchId: dispatch._id });
-    if (dispatch.isReceivedAtShop || dispatch.status === 'RECEIVED' || !ownsPendingStock(dispatch, shop)) {
-      return res.status(409).json({ message: 'Only an unused, unreceived challan with its own stock batch can be deleted' });
+    if (!shop || String(shop.readyStockId) !== String(dispatch.readyStockId)) {
+      return res.status(409).json({ message: 'Cannot delete: this challan does not have its own linked store stock batch.' });
     }
+    if (await Sale.exists({ 'items.inventorySourceId': shop._id })) {
+      return res.status(409).json({ message: 'Cannot delete: this store stock has linked sales. Delete those sales first.' });
+    }
+    if (!near(shop.availableWeightKg, shop.totalWeightKg) || !near(shop.availablePackets, shop.totalPackets)) {
+      return res.status(409).json({ message: 'Cannot delete: some quantity from this challan has already been sold.' });
+    }
+    // Note: an unused (0 sold) received challan can also be safely deleted —
+    // the full dispatched quantity + any dispatch loss returns to ReadyStock,
+    // and both DISPATCH & STORE_RECEIVE loss entries are cleared below.
 
     // Restore ReadyStock
     if (dispatch.readyStockId) {
