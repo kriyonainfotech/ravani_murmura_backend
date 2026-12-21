@@ -237,7 +237,7 @@ exports.deleteMember = async (req, res) => {
 // ==========================================
 
 // Get attendance for a specific date (dateStr: 'YYYY-MM-DD')
-// Returns all active team members with their recorded attendance or default 'Present'
+// Returns all active team members with their recorded attendance (unmarked rows stay blank)
 exports.getAttendanceByDate = async (req, res) => {
   try {
     const { dateStr } = req.query;
@@ -263,8 +263,8 @@ exports.getAttendanceByDate = async (req, res) => {
         department: m.department,
         salaryType: m.salaryType,
         baseSalary: m.baseSalary,
-        status: rec ? rec.status : 'Present', // default to Present if not marked
-        dayValue: rec ? rec.dayValue : 1.0,
+        status: rec ? rec.status : '',
+        dayValue: rec ? rec.dayValue : 0,
         overtimeHours: rec ? rec.overtimeHours : 0,
         notes: rec ? rec.notes : '',
         isMarked: !!rec,
@@ -272,13 +272,14 @@ exports.getAttendanceByDate = async (req, res) => {
       };
     });
 
-    // Summary counts for this date
+    // Summary counts for this date (only actually saved records)
     const summary = {
       total: attendanceList.length,
-      present: attendanceList.filter(a => a.status === 'Present').length,
-      halfDay: attendanceList.filter(a => a.status === 'Half Day').length,
-      absent: attendanceList.filter(a => a.status === 'Absent').length,
-      paidLeave: attendanceList.filter(a => a.status === 'Paid Leave').length
+      present: attendanceList.filter(a => a.isMarked && a.status === 'Present').length,
+      halfDay: attendanceList.filter(a => a.isMarked && a.status === 'Half Day').length,
+      absent: attendanceList.filter(a => a.isMarked && a.status === 'Absent').length,
+      paidLeave: attendanceList.filter(a => a.isMarked && a.status === 'Paid Leave').length,
+      unmarked: attendanceList.filter(a => !a.isMarked).length
     };
 
     res.json({ success: true, dateStr, list: attendanceList, summary });
