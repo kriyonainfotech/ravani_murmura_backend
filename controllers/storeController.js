@@ -1,10 +1,11 @@
 const Store = require('../models/Store');
 const bcrypt = require('bcryptjs');
+const { STORE_MODULES, buildDefaultPermissions, normalizePermissions } = require('../utils/storePermissions');
 
 // Create a new store
 exports.createStore = async (req, res) => {
   try {
-    const { name, email, password, mobileNumber } = req.body;
+    const { name, email, password, mobileNumber, permissions } = req.body;
 
     // Validation
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -27,12 +28,15 @@ exports.createStore = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
+    const normalizedPermissions = permissions ? normalizePermissions(permissions) : buildDefaultPermissions();
+
     // Create store
     const store = new Store({
       name,
       email,
       password: hashedPassword,
-      mobileNumber
+      mobileNumber,
+      permissions: normalizedPermissions
     });
 
     await store.save();
@@ -45,7 +49,8 @@ exports.createStore = async (req, res) => {
         name: store.name, 
         email: store.email, 
         mobileNumber: store.mobileNumber,
-        isActive: store.isActive 
+        isActive: store.isActive,
+        permissions: normalizePermissions(store.permissions)
       } 
     });
   } catch (error) {
@@ -56,10 +61,68 @@ exports.createStore = async (req, res) => {
 // Get all stores
 exports.getStores = async (req, res) => {
   try {
-    const stores = await Store.find().select('-password').sort({ createdAt: -1 });
-    res.status(200).json(stores);
+    const stores = await Store.find().select('-password').sort({ createdAt: -1 }).lean();
+    res.status(200).json(stores.map(s => ({ ...s, permissions: normalizePermissions(s.permissions) })));
   } catch (error) {
     res.status(500).json({ message: 'Error fetching stores', error: error.message });
+  }
+};
+
+// Permission metadata (used by the Access Panel UI)
+exports.getPermissionModules = (req, res) => {
+  res.status(200).json({ modules: STORE_MODULES, defaults: buildDefaultPermissions() });
+};
+
+// Logged-in store fetches its live permissions (no re-login needed after admin changes)
+exports.getMyAccess = async (req, res) => {
+  try {
+    if (req.user?.role !== 'store') {
+      return res.status(200).json({ role: req.user?.role, isActive: true, permissions: null, modules: STORE_MODULES });
+    }
+    const store = await Store.findById(req.user.id).select('name email isActive permissions').lean();
+    if (!store) {
+      return res.status(404).json({ success: false, message: 'Store not found' });
+    }
+    res.status(200).json({
+      role: 'store',
+      name: store.name,
+      email: store.email,
+      isActive: store.isActive !== false,
+      permissions: normalizePermissions(store.permissions),
+      modules: STORE_MODULES
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Error fetching access permissions', error: error.message });
+  }
+};
+
+// Update a store's granular sidebar/action permissions (Super Admin only)
+exports.updateStorePermissions = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { permissions } = req.body;
+    if (!permissions || typeof permissions !== 'object') {
+      return res.status(400).json({ success: false, message: 'Permissions object is required' });
+    }
+
+    const normalized = normalizePermissions(permissions);
+    const updatedStore = await Store.findByIdAndUpdate(
+      id,
+      { $set: { permissions: normalized } },
+      { new: true }
+    ).select('-password').lean();
+
+    if (!updatedStore) {
+      return res.status(404).json({ success: false, message: 'Store not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Access updated for ${updatedStore.name}`,
+      store: { ...updatedStore, permissions: normalizePermissions(updatedStore.permissions) }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Error updating store permissions', error: error.message });
   }
 };
 

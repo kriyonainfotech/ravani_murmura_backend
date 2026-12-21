@@ -19,15 +19,19 @@ exports.getProducts = async (req, res) => {
   }
 };
 
+const VALID_COSTING_UNITS = ['theli', 'kg', 'gram'];
+const normalizeCostingUnit = (u) => (VALID_COSTING_UNITS.includes(u) ? u : 'theli');
+
 exports.addProduct = async (req, res) => {
   try {
-    const { productName, packetSizeGrams } = req.body;
+    const { productName, packetSizeGrams, costingUnit } = req.body;
     if (!productName || !productName.trim()) {
       return res.status(400).json({ message: 'Product name is required' });
     }
     const cleanName = productName.trim();
+    const unit = normalizeCostingUnit(costingUnit);
     const grams = Number(packetSizeGrams);
-    if (!Number.isSafeInteger(grams) || grams <= 0) return res.status(400).json({ message: 'Enter a positive packet weight in whole GM' });
+    if (!Number.isSafeInteger(grams) || grams <= 0) return res.status(400).json({ message: 'Enter a positive weight in whole GM' });
     const ppk = 1000 / grams;
 
     let existing = await ProductSetting.findOne({
@@ -36,7 +40,7 @@ exports.addProduct = async (req, res) => {
     });
 
     if (existing) {
-      Object.assign(existing, req.body, { productName: cleanName, packetSizeGrams: grams, packetsPerKg: ppk });
+      Object.assign(existing, req.body, { productName: cleanName, costingUnit: unit, packetSizeGrams: grams, packetsPerKg: ppk });
       await existing.save();
       await recalcProduct(existing.productName);
       return res.status(200).json(existing);
@@ -45,6 +49,7 @@ exports.addProduct = async (req, res) => {
     const newProduct = new ProductSetting({
       ...req.body,
       productName: cleanName,
+      costingUnit: unit,
       packetSizeGrams: grams,
       packetsPerKg: ppk
     });
@@ -69,9 +74,10 @@ exports.updateProduct = async (req, res) => {
   try {
     const updates = { ...req.body };
     if (updates.productName) updates.productName = updates.productName.trim();
+    if (updates.costingUnit !== undefined) updates.costingUnit = normalizeCostingUnit(updates.costingUnit);
     if (updates.packetSizeGrams != null) {
       const grams = Number(updates.packetSizeGrams);
-      if (!Number.isSafeInteger(grams) || grams <= 0) return res.status(400).json({ message: 'Enter a positive packet weight in whole GM' });
+      if (!Number.isSafeInteger(grams) || grams <= 0) return res.status(400).json({ message: 'Enter a positive weight in whole GM' });
       updates.packetSizeGrams = grams;
       updates.packetsPerKg = 1000 / grams;
     } else delete updates.packetsPerKg;

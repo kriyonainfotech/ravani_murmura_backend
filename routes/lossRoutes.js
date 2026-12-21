@@ -1,21 +1,21 @@
 const express = require('express');
 const router = express.Router();
 const lossController = require('../controllers/lossController');
-const { protectSuperAdmin } = require('../middleware/authMiddleware');
+const { allowRoles, requirePermission } = require('../middleware/authMiddleware');
 
-// Read access for every panel (stage forms need reasons and limits)
+// Shared config/pending lookup stays open for stage forms & dashboard banner
 router.get('/config', lossController.getConfig);
 router.get('/pending-count', lossController.getPendingCount);
-router.get('/entries', lossController.getEntries);
-router.get('/filters', lossController.getFilterOptions);
-router.get('/reports/:type', lossController.getReport);
-router.get('/entries/:id/photo', lossController.getPhoto);
+router.get('/entries', allowRoles('super_admin', 'store'), requirePermission('waste', 'view'), lossController.getEntries);
+router.get('/filters', allowRoles('super_admin', 'store'), requirePermission('waste', 'view'), lossController.getFilterOptions);
+router.get('/reports/:type', allowRoles('super_admin', 'store'), requirePermission('waste', 'view'), lossController.getReport);
+router.get('/entries/:id/photo', allowRoles('super_admin', 'store'), requirePermission('waste', 'view'), lossController.getPhoto);
 router.put('/entries/:id/photo', lossController.setPhoto); // any panel can attach proof
 
-// Only the super admin changes limits and approves / rejects
-router.put('/config', protectSuperAdmin, lossController.updateConfig);
-router.put('/entries/:id/approve', protectSuperAdmin, lossController.approveEntry);
-router.put('/entries/:id/reject', protectSuperAdmin, lossController.rejectEntry);
-router.post('/backfill', protectSuperAdmin, lossController.backfill);
+// Changing limits & approving / rejecting follows Waste & Difference edit permission
+router.put('/config', allowRoles('super_admin', 'store'), requirePermission('waste', 'edit'), lossController.updateConfig);
+router.put('/entries/:id/approve', allowRoles('super_admin', 'store'), requirePermission('waste', 'edit'), lossController.approveEntry);
+router.put('/entries/:id/reject', allowRoles('super_admin', 'store'), requirePermission('waste', 'edit'), lossController.rejectEntry);
+router.post('/backfill', allowRoles('super_admin', 'store'), requirePermission('waste', 'edit'), lossController.backfill);
 
 module.exports = router;

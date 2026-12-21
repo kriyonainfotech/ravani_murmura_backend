@@ -3,6 +3,7 @@ const Store = require('../models/Store');
 const PackagingPanel = require('../models/PackagingPanel');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const { normalizePermissions } = require('../utils/storePermissions');
 
 exports.superAdminLogin = async (req, res) => {
   try {
@@ -83,7 +84,8 @@ exports.storeLogin = async (req, res) => {
         id: store._id,
         email: store.email,
         name: store.name,
-        role: store.role
+        role: store.role,
+        permissions: normalizePermissions(store.permissions)
       }
     });
 
@@ -141,7 +143,8 @@ exports.login = async (req, res) => {
         id: user._id,
         email: user.email,
         role: user.role,
-        name: user.name
+        name: user.name,
+        ...(user.role === 'store' ? { permissions: normalizePermissions(user.permissions) } : {})
       }
     });
 
