@@ -184,6 +184,7 @@ exports.deleteRequest = async (req, res) => {
     const ReadyStock = require('../models/ReadyStock');
     const PackagingDispatch = require('../models/PackagingDispatch');
     const Sale = require('../models/Sale');
+    const { allocationsOfRun } = require('../utils/cascadeDelete');
     const roundKg = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
 
     const request = await PackagingRequest.findById(req.params.id);
@@ -225,11 +226,9 @@ exports.deleteRequest = async (req, res) => {
 
           // Check every linked completed run for downstream dispatches or sales before modifying anything
           const runReadyMap = new Map();
-          for (const run of linkedRuns) {
+          const activeOrCompletedRuns = linkedRuns.filter(r => r.status !== 'CANCELLED');
+          for (const run of activeOrCompletedRuns) {
             if (run.status === 'COMPLETED') {
-              if (!Array.isArray(run.consumedAllocations)) {
-                return res.status(409).json({ message: `Older machine run ${run.runId} must be reconciled before deleting this transfer` });
-              }
               const readyBatches = await ReadyStock.find({ machineRunId: run._id });
               const ids = readyBatches.map(b => b._id);
               if (ids.length > 0) {
@@ -253,7 +252,7 @@ exports.deleteRequest = async (req, res) => {
           }
 
           // Reverse linked runs inside this atomic transaction
-          for (const run of linkedRuns) {
+          for (const run of activeOrCompletedRuns) {
             if (['RUNNING', 'PAUSED'].includes(run.status)) {
               if (run.batchAllocations && run.batchAllocations.length > 0) {
                 for (const alloc of run.batchAllocations) {
@@ -271,7 +270,7 @@ exports.deleteRequest = async (req, res) => {
                 }
               }
             } else if (run.status === 'COMPLETED') {
-              for (const alloc of run.consumedAllocations || []) {
+              for (const alloc of allocationsOfRun(run)) {
                 const s = await Stock.findById(alloc.stockId);
                 if (!s) {
                   return res.status(409).json({ message: 'Source stock batch missing while reversing machine run' });

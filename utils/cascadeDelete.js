@@ -10,6 +10,29 @@ const { removeLoss } = require('./lossLedger');
 const roundKg = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
 const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-8;
 
+// Derive raw + roll allocations for both new runs (consumedAllocations) and older runs
+const allocationsOfRun = (run) => {
+  if (Array.isArray(run?.consumedAllocations) && run.consumedAllocations.length > 0) {
+    return run.consumedAllocations;
+  }
+  const totalRolls = Number(run?.actualRollsConsumed) || 0;
+  const totalRaw = Number(run?.actualRawConsumed) || Number(run?.plannedRawQuantity) || 0;
+  if (Array.isArray(run?.batchAllocations) && run.batchAllocations.length > 0) {
+    let remainingRaw = totalRaw;
+    return run.batchAllocations.map((alloc, idx) => {
+      const qty = Math.min(Math.max(0, remainingRaw), Number(alloc.quantity) || 0);
+      remainingRaw = roundKg(remainingRaw - qty);
+      return {
+        stockId: alloc.stockId,
+        batchId: alloc.batchId,
+        quantity: qty,
+        rolls: idx === 0 ? totalRolls : 0
+      };
+    });
+  }
+  return run?.stockId ? [{ stockId: run.stockId, quantity: totalRaw, rolls: totalRolls }] : [];
+};
+
 /**
  * Safely deletes a Stock batch and all downstream unsold records in reverse order:
  *   ShopStock -> PackagingDispatch -> ReadyStock -> MachineRun -> PackagingRequest -> Stock
@@ -92,8 +115,8 @@ const cascadeDeleteStockBatch = async (stock) => {
           await other.save();
         }
       }
-    } else if (run.status === 'COMPLETED' && Array.isArray(run.consumedAllocations)) {
-      for (const alloc of run.consumedAllocations) {
+    } else if (run.status === 'COMPLETED') {
+      for (const alloc of allocationsOfRun(run)) {
         if (!alloc.stockId || String(alloc.stockId) === stockIdStr) continue;
         const other = await Stock.findById(alloc.stockId);
         if (other) {
@@ -139,4 +162,4 @@ const cascadeDeleteStockBatch = async (stock) => {
   };
 };
 
-module.exports = { cascadeDeleteStockBatch };
+module.exports = { cascadeDeleteStockBatch, allocationsOfRun };

@@ -53,16 +53,18 @@ const consumeForRun = async (run, stocks, rawKg, rolls, releaseReservations) => 
   return rawLeft > 0 || rollsLeft > 0 ? null : actual;
 };
 
+const { allocationsOfRun } = require('../utils/cascadeDelete');
+
 const restoreConsumed = async (run) => {
-  const recorded = run.consumedAllocations;
-  if (!recorded) return false;
+  const recorded = allocationsOfRun(run);
+  if (!recorded.length) return false;
   for (const allocation of recorded) {
     const stock = await Stock.findById(allocation.stockId);
     if (!stock) return false;
-    stock.packagingGodownQuantity = roundKg(stock.packagingGodownQuantity + allocation.quantity);
-    stock.packagingGodownConsumedQuantity = roundKg(Math.max(0, stock.packagingGodownConsumedQuantity - allocation.quantity));
-    stock.packagingRollQuantity += allocation.rolls;
-    stock.packagingRollConsumedQuantity = Math.max(0, stock.packagingRollConsumedQuantity - allocation.rolls);
+    stock.packagingGodownQuantity = roundKg(stock.packagingGodownQuantity + (allocation.quantity || 0));
+    stock.packagingGodownConsumedQuantity = roundKg(Math.max(0, stock.packagingGodownConsumedQuantity - (allocation.quantity || 0)));
+    stock.packagingRollQuantity += (allocation.rolls || 0);
+    stock.packagingRollConsumedQuantity = Math.max(0, stock.packagingRollConsumedQuantity - (allocation.rolls || 0));
     await stock.save();
   }
   return true;
