@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const atomicWrite = require('../middleware/atomicWrite');
 const { protectSuperAdmin } = require('../middleware/authMiddleware');
 const purchaseController = require('../controllers/purchaseController');
 
@@ -7,10 +8,10 @@ const purchaseController = require('../controllers/purchaseController');
 // but we should add auth middleware if needed.
 
 router.get('/', purchaseController.getPurchases);
-router.post('/', purchaseController.addPurchase);
-router.delete('/:id', protectSuperAdmin, purchaseController.deletePurchase);
-router.patch('/:id/status', purchaseController.updatePurchaseStatus);
+router.post('/', atomicWrite(purchaseController.addPurchase));
+router.delete('/:id', protectSuperAdmin, atomicWrite(purchaseController.deletePurchase));
+router.patch('/:id/status', atomicWrite(purchaseController.updatePurchaseStatus));
 
-router.put('/:id', protectSuperAdmin, purchaseController.updatePurchase);
+router.put('/:id', protectSuperAdmin, atomicWrite(purchaseController.updatePurchase));
 
 module.exports = router;

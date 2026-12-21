@@ -116,6 +116,7 @@ exports.getMembers = async (req, res) => {
 
     res.json({ success: true, members: enrichedMembers });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Could not fetch team members', error: err.message });
   }
 };
@@ -157,6 +158,7 @@ exports.createMember = async (req, res) => {
     await member.save();
     res.status(201).json({ success: true, message: 'Team member added successfully', member });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error creating team member', error: err.message });
   }
 };
@@ -196,6 +198,7 @@ exports.updateMember = async (req, res) => {
     await member.save();
     res.json({ success: true, message: 'Team member updated successfully', member });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error updating team member', error: err.message });
   }
 };
@@ -224,6 +227,7 @@ exports.deleteMember = async (req, res) => {
     await TeamMember.findByIdAndDelete(id);
     res.json({ success: true, message: 'Team member deleted successfully' });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error deleting team member', error: err.message });
   }
 };
@@ -279,6 +283,7 @@ exports.getAttendanceByDate = async (req, res) => {
 
     res.json({ success: true, dateStr, list: attendanceList, summary });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error loading attendance', error: err.message });
   }
 };
@@ -326,6 +331,7 @@ exports.saveAttendanceBulk = async (req, res) => {
 
     res.json({ success: true, message: `Attendance saved for ${bulkOps.length} members on ${dateStr}` });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error saving attendance', error: err.message });
   }
 };
@@ -370,6 +376,7 @@ exports.getMonthlyAttendanceSummary = async (req, res) => {
     const summaryList = Object.values(map);
     res.json({ success: true, month, daysInMonth: getDaysInMonth(month), list: summaryList });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error calculating monthly attendance', error: err.message });
   }
 };
@@ -429,6 +436,7 @@ exports.getMemberMonthlyAttendance = async (req, res) => {
       }
     });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error loading member monthly attendance', error: err.message });
   }
 };
@@ -468,6 +476,7 @@ exports.markSingleAttendance = async (req, res) => {
 
     res.json({ success: true, message: `Attendance marked as ${status} for ${dateStr}`, record });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error marking attendance', error: err.message });
   }
 };
@@ -521,6 +530,7 @@ exports.getAdvances = async (req, res) => {
       }
     });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error loading advances', error: err.message });
   }
 };
@@ -548,23 +558,19 @@ exports.createAdvance = async (req, res) => {
     // Optionally create an Expense in Finance for cash/bank ledger integration
     let linkedExpenseId = '';
     if (recordInFinance !== false) {
-      try {
-        const expId = await nextExpenseId();
-        await Expense.create({
-          expenseId: expId,
-          expenseDate: advanceDate ? new Date(advanceDate) : new Date(),
-          amount: numAmount,
-          paidFrom: paidFrom || 'Cash',
-          category: 'Salary / Payout',
-          paidTo: member.name,
-          description: `Staff Advance - ${member.name} (${advanceId})`,
-          reference: advanceId,
-          createdBy: req.user?.name || 'Admin'
-        });
-        linkedExpenseId = expId;
-      } catch (expErr) {
-        console.warn('Could not auto-create Expense for Advance:', expErr.message);
-      }
+      const expId = await nextExpenseId();
+      await Expense.create({
+        expenseId: expId,
+        expenseDate: advanceDate ? new Date(advanceDate) : new Date(),
+        amount: numAmount,
+        paidFrom: paidFrom || 'Cash',
+        category: 'Salary / Payout',
+        paidTo: member.name,
+        description: `Staff Advance - ${member.name} (${advanceId})`,
+        reference: advanceId,
+        createdBy: req.user?.name || 'Admin'
+      });
+      linkedExpenseId = expId;
     }
 
     const advance = new Advance({
@@ -586,6 +592,7 @@ exports.createAdvance = async (req, res) => {
 
     res.status(201).json({ success: true, message: `Advance of ₹${numAmount} recorded for ${member.name}`, advance });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error recording advance', error: err.message });
   }
 };
@@ -616,6 +623,7 @@ exports.deleteAdvance = async (req, res) => {
     await Advance.findByIdAndDelete(id);
     res.json({ success: true, message: 'Advance record deleted successfully' });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error deleting advance', error: err.message });
   }
 };
@@ -660,6 +668,7 @@ exports.getMemberAdvanceBalances = async (req, res) => {
 
     res.json({ success: true, balances: result });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error getting advance balances', error: err.message });
   }
 };
@@ -721,6 +730,7 @@ exports.getPayroll = async (req, res) => {
 
     res.json({ success: true, month, payrolls, summary });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error fetching payroll', error: err.message });
   }
 };
@@ -756,6 +766,7 @@ const syncMemberAdvanceDeductions = async (memberId) => {
       await adv.save();
     }
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     console.error('Error syncing advance deductions:', err);
   }
 };
@@ -904,6 +915,7 @@ exports.calculateMonthlyPayroll = async (req, res) => {
       count: results.length
     });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error calculating payroll', error: err.message });
   }
 };
@@ -952,6 +964,7 @@ exports.updatePayrollAdjustment = async (req, res) => {
 
     res.json({ success: true, message: 'Payroll updated successfully', payroll });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error updating payroll', error: err.message });
   }
 };
@@ -982,23 +995,19 @@ exports.recordPayrollPayment = async (req, res) => {
     // Optionally create Expense in Finance
     let linkedExpenseId = '';
     if (recordInFinance !== false) {
-      try {
-        const expId = await nextExpenseId();
-        await Expense.create({
-          expenseId: expId,
-          expenseDate: new Date(),
-          amount: numAmount,
-          paidFrom: paidFrom || 'Cash',
-          category: 'Salary / Payout',
-          paidTo: payroll.member.name,
-          description: `Salary Payout - ${payroll.member.name} (${payroll.monthLabel || payroll.month})`,
-          reference: reference || payroll.payrollId,
-          createdBy: req.user?.name || 'Admin'
-        });
-        linkedExpenseId = expId;
-      } catch (expErr) {
-        console.warn('Could not auto-create Expense for Payroll payment:', expErr.message);
-      }
+      const expId = await nextExpenseId();
+      await Expense.create({
+        expenseId: expId,
+        expenseDate: new Date(),
+        amount: numAmount,
+        paidFrom: paidFrom || 'Cash',
+        category: 'Salary / Payout',
+        paidTo: payroll.member.name,
+        description: `Salary Payout - ${payroll.member.name} (${payroll.monthLabel || payroll.month})`,
+        reference: reference || payroll.payrollId,
+        createdBy: req.user?.name || 'Admin'
+      });
+      linkedExpenseId = expId;
     }
 
     // Add payment record
@@ -1032,6 +1041,7 @@ exports.recordPayrollPayment = async (req, res) => {
       payroll
     });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error processing payroll payment', error: err.message });
   }
 };
@@ -1148,6 +1158,7 @@ exports.getMonthlyStatement = async (req, res) => {
       summary
     });
   } catch (err) {
+    if (err.code === 11000 || err.hasErrorLabel?.('TransientTransactionError')) throw err;
     res.status(500).json({ success: false, message: 'Error generating monthly statement', error: err.message });
   }
 };

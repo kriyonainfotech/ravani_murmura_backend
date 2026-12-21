@@ -1,12 +1,24 @@
 const Purchase = require('../models/Purchase');
 const Stock = require('../models/Stock');
 const ReadyStock = require('../models/ReadyStock');
+const { hasStockUsage } = require('../utils/stockUsage');
 const { recalcReadyStock } = require('../utils/costing');
 const { buildSplit, resplit, splitSummary, recordLoss, removeLoss } = require('../utils/lossLedger');
 const Expense = require('../models/Expense');
 const { round2, purchasePaid, purchasePaymentError, payPurchase, fundsError } = require('../utils/finance');
 
 const receivedOf = (p) => (p.receivedQuantity != null ? Number(p.receivedQuantity) : Number(p.quantity) || 0);
+const checkPurchaseStock = async (purchase, status, received, split, productName) => {
+  const stock = await Stock.findOne({ purchaseId: purchase._id });
+  if (!Number.isFinite(received) || received < 0) return 'Enter a valid received weight';
+  if (!stock || !await hasStockUsage(stock)) return null;
+  if (status !== 'Completed' || (productName && productName !== stock.productName)) {
+    return 'Reverse linked transfers and production before reopening or changing the product on this purchase';
+  }
+  const moved = Math.max(0, stock.purchasedQuantity - stock.remainingQuantity);
+  const wastage = split?.wastageQty ?? (Number(purchase.stockWastageQty) || 0);
+  return received - wastage + 1e-8 < moved ? 'Received usable quantity cannot be lower than the stock already moved' : null;
+};
 
 // Validate the ordered-vs-received split sent by the client (null when the client sent none)
 const splitFromBody = (body, quantity, receivedQty) => {
@@ -14,14 +26,17 @@ const splitFromBody = (body, quantity, receivedQty) => {
   return buildSplit({ expected: quantity, actual: receivedQty, input: body.loss, mode: 'received', unitLabel: 'KG' });
 };
 
-// Move damaged quantity in / out of the stock batch so usable stock = received - wastage
+// Reconcile the usable total on every edit, keeping the quantity already moved fixed.
 const applyStockWastage = async (purchase, stock, wastageQty) => {
-  const delta = (Number(wastageQty) || 0) - (Number(purchase.stockWastageQty) || 0);
-  if (!stock || delta === 0) return;
-  stock.purchasedQuantity = Number(stock.purchasedQuantity) - delta;
-  stock.remainingQuantity = Math.max(0, Number(stock.remainingQuantity) - delta);
-  await stock.save();
-  purchase.stockWastageQty = Number(wastageQty) || 0;
+  const waste = Number(wastageQty) || 0;
+  if (stock) {
+    const usable = receivedOf(purchase) - waste;
+    const delta = usable - (Number(stock.purchasedQuantity) || 0);
+    stock.purchasedQuantity = usable;
+    stock.remainingQuantity = Math.max(0, Number((stock.remainingQuantity + delta).toFixed(3)));
+    await stock.save();
+  }
+  purchase.stockWastageQty = waste;
 };
 
 // Stage 1 of the loss ledger: ordered vs received at the shop godown
@@ -64,9 +79,6 @@ const createStockBatch = async (purchase) => {
 
   if (stock) {
     // Update existing batch for this purchase
-    const diff = incomingQty - (Number(stock.purchasedQuantity) || 0);
-    stock.purchasedQuantity = incomingQty;
-    stock.remainingQuantity = Math.max(0, (Number(stock.remainingQuantity) || 0) + diff);
     stock.purchaseRate = incomingRate;
     stock.productName = prodName;
     stock.supplier = purchase.supplier;
@@ -122,6 +134,7 @@ exports.getPurchases = async (req, res) => {
     expenses.forEach(e => { (byPurchase[e.purchase] = byPurchase[e.purchase] || []).push(e); });
     res.status(200).json(purchases.map(p => ({ ...p.toObject(), payments: byPurchase[p._id] || [] })));
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error fetching purchases', error: error.message });
   }
 };
@@ -130,19 +143,19 @@ exports.getPurchases = async (req, res) => {
 exports.addPurchase = async (req, res) => {
   try {
     // Generate a unique Purchase ID
-    const lastPurchase = await Purchase.findOne().sort({ purchaseId: -1 });
-    let nextNum = 1;
-    if (lastPurchase && lastPurchase.purchaseId && lastPurchase.purchaseId.startsWith('PUR-')) {
-      const lastNum = parseInt(lastPurchase.purchaseId.replace('PUR-', ''), 10);
-      if (!isNaN(lastNum)) {
-        nextNum = lastNum + 1;
-      }
-    }
+    const ids = await Purchase.distinct('purchaseId');
+    const nextNum = 1 + ids.reduce((max, value) => Math.max(max, Number(/^PUR-(\d+)$/i.exec(value)?.[1]) || 0), 0);
     const sequenceNumber = nextNum.toString().padStart(3, '0');
     const purchaseId = `PUR-${sequenceNumber}`;
 
     // Money paid to the supplier now (only when the purchase is added as Completed)
     const { payment, ...body } = req.body;
+    if (!Number.isFinite(Number(body.quantity)) || Number(body.quantity) <= 0 ||
+        !Number.isFinite(Number(body.rate)) || Number(body.rate) <= 0 ||
+        (body.receivedQuantity != null && (!Number.isFinite(Number(body.receivedQuantity)) || Number(body.receivedQuantity) < 0))) {
+      return res.status(400).json({ message: 'Enter a positive ordered weight and rate and a valid received weight' });
+    }
+    body.totalPrice = (Number(body.receivedQuantity ?? body.quantity) || 0) * Number(body.rate);
     if (body.billNumber !== undefined) body.billNumber = String(body.billNumber).trim();
     if (body.partyMobileNumber !== undefined) body.partyMobileNumber = String(body.partyMobileNumber).trim();
     // Created by = the logged-in panel (store name); super admin keeps the name the form sends
@@ -169,8 +182,8 @@ exports.addPurchase = async (req, res) => {
       body.driverFreightTotal = dUnit === 'paise'
         ? Math.round((wt * dRate / 100) * 100) / 100
         : Math.round((wt * dRate) * 100) / 100;
-      if (!body.transportCost || Number(body.transportCost) === 0) {
-        body.transportCost = dUnit === 'paise' ? (dRate / 100) : dRate;
+      if (body.transportCost == null && body.costingUnit !== 'theli') {
+        body.transportCost = (dUnit === 'paise' ? dRate / 100 : dRate) / (body.costingUnit === 'gram' ? 1000 : 1);
       }
     }
 
@@ -197,6 +210,7 @@ exports.addPurchase = async (req, res) => {
 
     res.status(201).json(savedPurchase);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error adding purchase', error: error.message });
   }
 };
@@ -205,10 +219,14 @@ exports.addPurchase = async (req, res) => {
 exports.deletePurchase = async (req, res) => {
   try {
     const { id } = req.params;
-    const deletedPurchase = await Purchase.findByIdAndDelete(id);
+    const deletedPurchase = await Purchase.findById(id);
     if (!deletedPurchase) {
       return res.status(404).json({ message: 'Purchase not found' });
     }
+    if (await hasStockUsage(await Stock.findOne({ purchaseId: deletedPurchase._id }))) {
+      return res.status(409).json({ message: 'Reverse linked transfers and production before deleting this purchase' });
+    }
+    await Purchase.findByIdAndDelete(id);
 
     // Delete the corresponding stock batch created specifically for this purchase
     await Stock.findOneAndDelete({ purchaseId: deletedPurchase._id });
@@ -217,6 +235,7 @@ exports.deletePurchase = async (req, res) => {
 
     res.status(200).json({ message: 'Purchase and associated stock batch removed successfully' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error deleting purchase', error: error.message });
   }
 };
@@ -230,22 +249,23 @@ exports.updatePurchaseStatus = async (req, res) => {
     let updateFields = { status };
     if (billNumber !== undefined) updateFields.billNumber = String(billNumber).trim();
     if (partyMobileNumber !== undefined) updateFields.partyMobileNumber = String(partyMobileNumber).trim();
-    let purchase = null;
+    const purchase = await Purchase.findById(id);
+    if (!purchase) return res.status(404).json({ message: 'Purchase not found' });
     let split = null;
 
     // Supplier payment made while completing: check it against the bill total after this change
     const payNow = status === 'Completed' && round2(payment?.amount) > 0 ? payment : null;
+    if (status !== 'Completed' && purchasePaid(purchase) > 0) {
+      return res.status(409).json({ message: 'Reverse supplier payments before reopening this purchase' });
+    }
     if (payNow) {
-      const current = await Purchase.findById(id);
-      if (!current) return res.status(404).json({ message: 'Purchase not found' });
-      const newTotal = receivedQty !== undefined ? Number(receivedQty) * current.rate : Number(current.totalPrice) || 0;
-      const payErr = purchasePaymentError(payNow, newTotal - purchasePaid(current))
+      const newTotal = receivedQty !== undefined ? Number(receivedQty) * purchase.rate : Number(purchase.totalPrice) || 0;
+      const payErr = purchasePaymentError(payNow, newTotal - purchasePaid(purchase))
         || await fundsError(payNow.paidFrom, payNow.amount);
       if (payErr) return res.status(400).json({ message: payErr });
     }
 
     if (receivedQty !== undefined) {
-      purchase = await Purchase.findById(id);
       if (purchase) {
         if (status === 'Completed') {
           const checked = splitFromBody(req.body, purchase.quantity, Number(receivedQty));
@@ -266,11 +286,16 @@ exports.updatePurchaseStatus = async (req, res) => {
         }
       }
     }
+    if (updateFields.totalPrice !== undefined && updateFields.totalPrice < purchasePaid(purchase) - 0.005) {
+      return res.status(409).json({ message: 'The revised bill total is below the amount already paid' });
+    }
 
+    const stockError = await checkPurchaseStock(purchase, status, updateFields.receivedQuantity ?? receivedOf(purchase), split);
+    if (stockError) return res.status(409).json({ message: stockError });
     const updatedPurchase = await Purchase.findByIdAndUpdate(
       id,
       updateFields,
-      { new: true }
+      { new: true, runValidators: true }
     );
     if (!updatedPurchase) {
       return res.status(404).json({ message: 'Purchase not found' });
@@ -287,6 +312,7 @@ exports.updatePurchaseStatus = async (req, res) => {
 
     res.status(200).json(updatedPurchase);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error updating status', error: error.message });
   }
 };
@@ -307,6 +333,9 @@ exports.updatePurchase = async (req, res) => {
     // Validate the wastage / difference split against the final quantities
     let split = null;
     const finalStatus = updates.status || purchase.status;
+    if (finalStatus !== 'Completed' && purchasePaid(purchase) > 0) {
+      return res.status(409).json({ message: 'Reverse supplier payments before reopening this purchase' });
+    }
     if (finalStatus === 'Completed' && updates.loss) {
       const qty = updates.quantity !== undefined ? Number(updates.quantity) : Number(purchase.quantity);
       const got = updates.receivedQuantity !== undefined ? Number(updates.receivedQuantity) : receivedOf(purchase);
@@ -317,6 +346,11 @@ exports.updatePurchase = async (req, res) => {
     delete updates.loss;
     delete updates.receiveLoss;
     delete updates.amountPaid; // only changed through finance payments
+    delete updates.stockWastageQty;
+    delete updates.purchaseId;
+    const nextReceived = Number(updates.receivedQuantity ?? purchase.receivedQuantity ?? updates.quantity ?? purchase.quantity);
+    const stockError = await checkPurchaseStock(purchase, finalStatus, nextReceived, split, updates.item);
+    if (stockError) return res.status(409).json({ message: stockError });
 
     // Recalculate total price if rate or receivedQty changes
     if (updates.receivedQuantity !== undefined && updates.rate !== undefined) {
@@ -325,6 +359,14 @@ exports.updatePurchase = async (req, res) => {
        updates.totalPrice = Number(updates.receivedQuantity) * purchase.rate;
     } else if (updates.rate !== undefined) {
        updates.totalPrice = (purchase.receivedQuantity || purchase.quantity) * Number(updates.rate);
+    }
+    if (!Number.isFinite(Number(updates.rate ?? purchase.rate)) || Number(updates.rate ?? purchase.rate) <= 0 ||
+        !Number.isFinite(Number(updates.quantity ?? purchase.quantity)) || Number(updates.quantity ?? purchase.quantity) <= 0) {
+      return res.status(400).json({ message: 'Enter a positive ordered weight and rate' });
+    }
+    updates.totalPrice = nextReceived * Number(updates.rate ?? purchase.rate);
+    if (updates.totalPrice < purchasePaid(purchase) - 0.005) {
+      return res.status(409).json({ message: 'The revised bill total is below the amount already paid' });
     }
 
     // Recalculate driver freight total
@@ -337,15 +379,16 @@ exports.updatePurchase = async (req, res) => {
       updates.driverFreightTotal = effectiveUnit === 'paise'
         ? Math.round((effectiveQty * effectiveRate / 100) * 100) / 100
         : Math.round((effectiveQty * effectiveRate) * 100) / 100;
-      if (updates.transportCost === undefined && (!purchase.transportCost || purchase.transportCost === 0)) {
-        updates.transportCost = effectiveUnit === 'paise' ? (effectiveRate / 100) : effectiveRate;
+      const costUnit = updates.costingUnit || purchase.costingUnit;
+      if (updates.transportCost === undefined && !purchase.transportCost && costUnit !== 'theli') {
+        updates.transportCost = (effectiveUnit === 'paise' ? effectiveRate / 100 : effectiveRate) / (costUnit === 'gram' ? 1000 : 1);
       }
     }
 
     const updatedPurchase = await Purchase.findByIdAndUpdate(
       id,
       updates,
-      { new: true }
+      { new: true, runValidators: true }
     );
     
     if (updatedPurchase.status === 'Completed') {
@@ -381,6 +424,7 @@ exports.updatePurchase = async (req, res) => {
     
     res.status(200).json(updatedPurchase);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error updating purchase', error: error.message });
   }
 };

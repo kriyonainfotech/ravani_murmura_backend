@@ -2,12 +2,20 @@ const PackagingDispatch = require('../models/PackagingDispatch');
 const ReadyStock = require('../models/ReadyStock');
 const ShopStock = require('../models/ShopStock');
 const { buildSplit, splitSummary, recordLoss, removeLoss } = require('../utils/lossLedger');
+const near = (a, b) => Math.abs(Number(a) - Number(b)) < 1e-8;
+const ownsPendingStock = (dispatch, stock) => !!stock &&
+  String(stock.readyStockId) === String(dispatch.readyStockId) &&
+  near(stock.totalWeightKg, dispatch.weightToDispatchKg) &&
+  near(stock.availableWeightKg, stock.totalWeightKg) &&
+  near(stock.totalPackets, dispatch.packetsToDispatch) &&
+  near(stock.availablePackets, stock.totalPackets);
+exports.ownsPendingStock = ownsPendingStock;
 
 // Stage 4 of the loss ledger: packets taken from ready stock vs good packets loaded
 const syncDispatchLoss = async (dispatch) => {
   if (!dispatch.dispatchLoss) return;
   await recordLoss({
-    stage: 'DISPATCH', unit: 'THELI', refModel: 'PackagingDispatch', refId: dispatch._id, refCode: dispatch.dispatchId,
+    stage: 'DISPATCH', unit: dispatch.bulkStock ? 'KG' : 'THELI', refModel: 'PackagingDispatch', refId: dispatch._id, refCode: dispatch.dispatchId,
     productName: dispatch.productType, stockBatchId: dispatch.stockBatchId, packetSizeGrams: dispatch.packetSizeGrams,
     party: dispatch.destinationStore, split: dispatch.dispatchLoss, recordedBy: dispatch.preparedBy, entryDate: dispatch.dispatchedAt
   });
@@ -36,6 +44,7 @@ exports.getNextChallanIdEndpoint = async (req, res) => {
     const nextId = await getNextChallanId();
     res.status(200).json({ nextChallanId: nextId });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error generating next challan ID', error: error.message });
   }
 };
@@ -44,7 +53,8 @@ exports.createReadyDispatch = async (req, res) => {
   try {
     const { 
       dispatchId: customDispatchId,
-      readyStockId, packetsToDispatch, destinationStore, destinationAddress, fromAddress,
+      readyStockId, packetsToDispatch: requestedPackets, weightToDispatchKg: requestedKg,
+      quantityUnit = 'theli', destinationStore, destinationAddress, fromAddress,
       driverId, driverName, driverMobileNumber, tempoNumberPlate,
       driverRatePerKg, driverRateUnit, driverFreightTotal,
       notes, preparedBy,
@@ -54,27 +64,44 @@ exports.createReadyDispatch = async (req, res) => {
     const readyStock = await ReadyStock.findById(readyStockId);
     if (!readyStock) return res.status(404).json({ message: 'Ready Stock not found' });
 
-    // Packets found damaged (wastage) or missing (difference) while loading come out of ready stock too
+    const bulkStock = ['kg', 'gram'].includes(readyStock.costingUnit);
+    if (!['theli', 'kg', 'gram'].includes(quantityUnit) || (bulkStock && quantityUnit === 'theli')) {
+      return res.status(400).json({ message: 'Select a valid quantity unit for this stock' });
+    }
+    const kgPerPacket = Number(readyStock.packetSizeGrams) / 1000;
+    const weightToDispatchKg = quantityUnit === 'theli' ? Number(requestedPackets) * kgPerPacket : Number(requestedKg);
+    const roundKg = value => Number(value.toFixed(3));
+    const availableKg = Number(readyStock.availableWeightKg) || 0;
+    const availablePackets = Number(readyStock.availablePackets) || 0;
+    const packetEquivalent = weightToDispatchKg / kgPerPacket;
+    if (!Number.isFinite(weightToDispatchKg) || weightToDispatchKg <= 0 ||
+        (quantityUnit !== 'theli' && Math.abs(weightToDispatchKg - roundKg(weightToDispatchKg)) > 1e-9)) {
+      return res.status(400).json({ message: 'Enter a positive quantity in whole grams or packets' });
+    }
+    if (!bulkStock && (!Number.isFinite(packetEquivalent) || Math.abs(packetEquivalent - Math.round(packetEquivalent)) > 1e-9)) {
+      return res.status(400).json({ message: `Enter a weight that matches whole ${readyStock.packetSizeGrams}g packets` });
+    }
+
     const input = req.body.dispatchLoss || {};
     const lostW = Number(input.wastageQty) || 0;
     const lostD = Number(input.differenceQty) || 0;
-    if (!Number.isInteger(lostW) || !Number.isInteger(lostD) || lostW < 0 || lostD < 0) {
-      return res.status(400).json({ message: 'Damaged / missing packets must be whole numbers' });
+    const validLoss = value => Number.isFinite(value) && value >= 0 &&
+      (bulkStock ? Math.abs(value - roundKg(value)) < 1e-9 : Number.isInteger(value));
+    if (!validLoss(lostW) || !validLoss(lostD)) {
+      return res.status(400).json({ message: bulkStock ? 'Enter damaged / missing weight in whole grams' : 'Damaged / missing packets must be whole numbers' });
+    }
+    const lost = lostW + lostD;
+    const lostKg = bulkStock ? lost : lost * kgPerPacket;
+    const packetsPerBulkKg = availableKg > 0 ? availablePackets / availableKg : 0;
+    const packetsToDispatch = bulkStock ? weightToDispatchKg * packetsPerBulkKg : Math.round(packetEquivalent);
+    const lostPackets = bulkStock ? lostKg * packetsPerBulkKg : lost;
+    if (availableKg + 1e-9 < weightToDispatchKg + lostKg || availablePackets + 1e-9 < packetsToDispatch + lostPackets) {
+      return res.status(400).json({ message: 'Insufficient ready stock for the quantity sent and any loading loss' });
     }
     const loss = buildSplit({
-      expected: Number(packetsToDispatch) + lostW + lostD, input, mode: 'direct', unitLabel: 'packets'
+      expected: (bulkStock ? weightToDispatchKg : packetsToDispatch) + lost, input, mode: 'direct', unitLabel: bulkStock ? 'KG' : 'packets'
     });
     if (loss.error) return res.status(400).json({ message: loss.error });
-    const packetsTaken = loss.split.expectedQty;
-
-    if (readyStock.availablePackets < packetsTaken) {
-      return res.status(400).json({ message: lostW + lostD > 0
-        ? `Insufficient ready stock: ${packetsTaken} packets needed (incl. ${lostW + lostD} damaged / missing), ${readyStock.availablePackets} available`
-        : 'Insufficient ready stock' });
-    }
-
-    const weightToDispatchKg = (packetsToDispatch * readyStock.packetSizeGrams) / 1000;
-    const kgPerPacket = readyStock.packetSizeGrams / 1000;
 
     let dispatchId = customDispatchId ? String(customDispatchId).trim() : '';
     if (!dispatchId) {
@@ -104,6 +131,9 @@ exports.createReadyDispatch = async (req, res) => {
       packetSizeGrams: readyStock.packetSizeGrams,
       packetsToDispatch,
       weightToDispatchKg,
+      quantityUnit,
+      bulkStock,
+      lostPacketEquivalent: lostPackets,
       destinationStore,
       destinationAddress,
       fromAddress,
@@ -115,67 +145,48 @@ exports.createReadyDispatch = async (req, res) => {
       driverRateUnit: unit,
       driverFreightTotal: calculatedFreight,
       notes,
-      wastageKg: req.body.dispatchLoss ? loss.split.wastageQty * kgPerPacket : (wastageKg ? Number(wastageKg) : 0),
-      wastageReason: req.body.dispatchLoss ? splitSummary(loss.split, 'pkts') : (wastageReason || ''),
+      wastageKg: req.body.dispatchLoss ? loss.split.wastageQty * (bulkStock ? 1 : kgPerPacket) : (wastageKg ? Number(wastageKg) : 0),
+      wastageReason: req.body.dispatchLoss ? splitSummary(loss.split, bulkStock ? 'KG' : 'pkts') : (wastageReason || ''),
       dispatchLoss: loss.split,
       preparedBy: (req.user?.role === 'packaging' ? req.user.name : preparedBy) || req.user?.name || 'Packaging User'
     });
 
     await newDispatch.save();
 
-    const lostPackets = lostW + lostD;
-    readyStock.availablePackets -= packetsTaken;
-    readyStock.availableWeightKg -= weightToDispatchKg + lostPackets * kgPerPacket;
+    readyStock.availablePackets = Math.max(0, availablePackets - packetsToDispatch - lostPackets);
+    readyStock.availableWeightKg = Math.max(0, availableKg - weightToDispatchKg - lostKg);
     readyStock.dispatchedPackets += Number(packetsToDispatch);
     readyStock.dispatchedWeightKg += weightToDispatchKg;
     readyStock.lostPackets = (readyStock.lostPackets || 0) + lostPackets;
-    readyStock.lostWeightKg = (readyStock.lostWeightKg || 0) + lostPackets * kgPerPacket;
+    readyStock.lostWeightKg = (readyStock.lostWeightKg || 0) + lostKg;
     await readyStock.save();
     await syncDispatchLoss(newDispatch);
 
-    // Auto-create/sync into ShopStock so that Shop has ready inventory immediately
-    let shopStock = await ShopStock.findOne({
-      storeName: { $regex: new RegExp(`^${(destinationStore || 'Main Shop').trim()}$`, 'i') },
-      productType: { $regex: new RegExp(`^${readyStock.productType.trim()}$`, 'i') },
-      packetSizeGrams: Number(readyStock.packetSizeGrams)
+    // A challan owns its own pending store-stock row and its original batch cost.
+    const derivedCostKg = readyStock.costPerKg || (readyStock.packetSizeGrams > 0 ? (readyStock.costPerPacket * (1000 / readyStock.packetSizeGrams)) : 0);
+    const derivedCostGm = readyStock.costPerGram || (derivedCostKg / 1000);
+    await ShopStock.create({
+      storeName: destinationStore || 'Main Shop',
+      dispatchId: newDispatch._id,
+      readyStockId: readyStock._id,
+      productionBatchId: readyStock.productionBatchId,
+      stockBatchId: readyStock.stockBatchId || '',
+      productType: readyStock.productType,
+      packetSizeGrams: readyStock.packetSizeGrams,
+      totalPackets: packetsToDispatch,
+      totalWeightKg: weightToDispatchKg,
+      availablePackets: packetsToDispatch,
+      availableWeightKg: weightToDispatchKg,
+      costPerPacket: readyStock.costPerPacket || 0,
+      costPerKg: derivedCostKg,
+      costPerGram: derivedCostGm,
+      costingUnit: readyStock.costingUnit || 'theli',
+      receivedDate: new Date()
     });
-
-    if (shopStock) {
-      shopStock.totalPackets = (Number(shopStock.totalPackets) || 0) + packetsToDispatch;
-      shopStock.totalWeightKg = Number(((Number(shopStock.totalWeightKg) || 0) + weightToDispatchKg).toFixed(2));
-      shopStock.availablePackets = (Number(shopStock.availablePackets) || 0) + packetsToDispatch;
-      shopStock.availableWeightKg = Number(((Number(shopStock.availableWeightKg) || 0) + weightToDispatchKg).toFixed(2));
-      shopStock.costPerPacket = readyStock.costPerPacket || shopStock.costPerPacket || 0;
-      shopStock.costPerKg = readyStock.costPerKg || (readyStock.packetSizeGrams > 0 ? (readyStock.costPerPacket * (1000 / readyStock.packetSizeGrams)) : shopStock.costPerKg || 0);
-      shopStock.costPerGram = readyStock.costPerGram || ((shopStock.costPerKg || 0) / 1000);
-      shopStock.dispatchId = newDispatch._id;
-      shopStock.receivedDate = new Date();
-      await shopStock.save();
-    } else {
-      const derivedCostKg = readyStock.costPerKg || (readyStock.packetSizeGrams > 0 ? (readyStock.costPerPacket * (1000 / readyStock.packetSizeGrams)) : 0);
-      const derivedCostGm = readyStock.costPerGram || (derivedCostKg / 1000);
-      await ShopStock.create({
-        storeName: destinationStore || 'Main Shop',
-        dispatchId: newDispatch._id,
-        readyStockId: readyStock._id,
-        productionBatchId: readyStock.productionBatchId,
-        stockBatchId: readyStock.stockBatchId || '',
-        productType: readyStock.productType,
-        packetSizeGrams: readyStock.packetSizeGrams,
-        totalPackets: packetsToDispatch,
-        totalWeightKg: weightToDispatchKg,
-        availablePackets: packetsToDispatch,
-        availableWeightKg: weightToDispatchKg,
-        costPerPacket: readyStock.costPerPacket || 0,
-        costPerKg: derivedCostKg,
-        costPerGram: derivedCostGm,
-        costingUnit: readyStock.costingUnit || 'theli',
-        receivedDate: new Date()
-      });
-    }
 
     res.status(201).json(newDispatch);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -185,6 +196,7 @@ exports.getDispatches = async (req, res) => {
     const dispatches = await PackagingDispatch.find().sort({ dispatchedAt: -1 });
     res.status(200).json(dispatches);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -199,6 +211,7 @@ exports.getReadyStock = async (req, res) => {
     }).sort({ productionDate: -1 });
     res.status(200).json(stock);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -208,6 +221,7 @@ exports.getAllReadyStock = async (req, res) => {
     const stock = await ReadyStock.find().sort({ productionDate: -1 });
     res.status(200).json(stock);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -217,6 +231,7 @@ exports.getDispatchHistoryByReadyStock = async (req, res) => {
     const dispatches = await PackagingDispatch.find({ readyStockId: req.params.id }).sort({ dispatchedAt: -1 });
     res.status(200).json(dispatches);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -226,18 +241,29 @@ exports.updateReadyStock = async (req, res) => {
     const { availablePackets, availableWeightGrams, costPerKg, costPerPacket } = req.body;
     const stock = await ReadyStock.findById(req.params.id);
     if (!stock) return res.status(404).json({ message: 'Not found' });
+    const bulk = ['kg', 'gram'].includes(stock.costingUnit);
+    if (availablePackets !== undefined && !bulk && (!Number.isSafeInteger(Number(availablePackets)) || Number(availablePackets) < 0)) {
+      return res.status(400).json({ message: 'Enter a nonnegative whole packet count' });
+    }
+    if (availableWeightGrams !== undefined && (!Number.isSafeInteger(Number(availableWeightGrams)) || Number(availableWeightGrams) < 0)) {
+      return res.status(400).json({ message: 'Enter a nonnegative weight in whole grams' });
+    }
     
-    if (availablePackets !== undefined) stock.availablePackets = Number(availablePackets);
+    if (availablePackets !== undefined && !bulk) stock.availablePackets = Number(availablePackets);
     if (availableWeightGrams !== undefined) {
       stock.availableWeightGrams = Number(availableWeightGrams);
       stock.availableWeightKg = Number((Number(availableWeightGrams) / 1000).toFixed(4));
     }
+    if (!bulk && (availablePackets !== undefined || availableWeightGrams !== undefined) &&
+        !near(stock.availablePackets * stock.packetSizeGrams / 1000, stock.availableWeightKg)) {
+      return res.status(400).json({ message: 'The weight must match the available whole packets' });
+    }
     if (costPerKg !== undefined && costPerKg !== '') {
+      if (!(Number(costPerKg) > 0) || !Number.isFinite(Number(costPerKg))) return res.status(400).json({ message: 'Enter a positive cost per KG' });
+      stock.selectedCostPerKg = Number(costPerKg);
       stock.costPerKg = Number(costPerKg);
       stock.costPerGram = Number(costPerKg) / 1000;
-      if (!stock.costPerPacket || stock.costingUnit === 'kg') {
-        stock.costPerPacket = Number(costPerKg) * (stock.packetSizeGrams / 1000);
-      }
+      stock.costPerPacket = Number(costPerKg) * (stock.packetSizeGrams / 1000);
       if (stock.costing) {
         stock.costing.costPerKg = Number(costPerKg);
         stock.costing.costPerPacket = stock.costPerPacket;
@@ -257,15 +283,23 @@ exports.updateReadyStock = async (req, res) => {
     await stock.save();
     res.json(stock);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
 
 exports.deleteReadyStock = async (req, res) => {
   try {
+    const stock = await ReadyStock.findById(req.params.id);
+    if (!stock) return res.status(404).json({ message: 'Ready stock not found' });
+    if (stock.machineRunId || await PackagingDispatch.exists({ readyStockId: stock._id }) ||
+        await require('../models/Sale').exists({ 'items.inventorySourceId': stock._id })) {
+      return res.status(409).json({ message: 'Reverse the source production and downstream activity before deleting this batch' });
+    }
     await ReadyStock.findByIdAndDelete(req.params.id);
     res.json({ message: 'Deleted' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -284,8 +318,42 @@ exports.updateDispatch = async (req, res) => {
     const dispatch = await PackagingDispatch.findById(req.params.id);
     if (!dispatch) return res.status(404).json({ message: 'Not found' });
     
-    if (packetsDispatched !== undefined) dispatch.packetsDispatched = packetsDispatched;
-    if (weightDispatched !== undefined) dispatch.weightDispatched = weightDispatched;
+    const requestedKg = weightDispatched === undefined ? dispatch.weightToDispatchKg : Number(weightDispatched);
+    const requestedPackets = packetsDispatched === undefined ? dispatch.packetsToDispatch : Number(packetsDispatched);
+    if (!near(requestedKg, dispatch.weightToDispatchKg) || !near(requestedPackets, dispatch.packetsToDispatch)) {
+      const shop = await ShopStock.findOne({ dispatchId: dispatch._id });
+      if (dispatch.isReceivedAtShop || dispatch.status === 'RECEIVED' || !ownsPendingStock(dispatch, shop)) {
+        return res.status(409).json({ message: 'Quantity can only be edited on an unused, unreceived challan with its own stock batch' });
+      }
+      const stock = await ReadyStock.findById(dispatch.readyStockId);
+      if (!stock) return res.status(409).json({ message: 'Source batch is missing' });
+      const packetKg = dispatch.packetSizeGrams / 1000;
+      const weight = dispatch.quantityUnit === 'theli' ? requestedPackets * packetKg : requestedKg;
+      const weightAvailable = stock.availableWeightKg + dispatch.weightToDispatchKg;
+      const packetsAvailable = stock.availablePackets + dispatch.packetsToDispatch;
+      const packets = dispatch.bulkStock
+        ? weight * (weightAvailable > 0 ? packetsAvailable / weightAvailable : 0)
+        : Math.round(weight / packetKg);
+      if (!Number.isFinite(weight) || weight <= 0 || (!dispatch.bulkStock && !near(packets * packetKg, weight))) {
+        return res.status(400).json({ message: 'Enter a positive quantity that fits the stock unit and packet size' });
+      }
+      if (weight > weightAvailable + 1e-8 || packets > packetsAvailable + 1e-8) {
+        return res.status(400).json({ message: 'Insufficient ready stock for the revised quantity' });
+      }
+      stock.availableWeightKg = Math.max(0, weightAvailable - weight);
+      stock.availablePackets = Math.max(0, packetsAvailable - packets);
+      stock.dispatchedWeightKg += weight - dispatch.weightToDispatchKg;
+      stock.dispatchedPackets += packets - dispatch.packetsToDispatch;
+      dispatch.weightToDispatchKg = shop.totalWeightKg = shop.availableWeightKg = weight;
+      dispatch.packetsToDispatch = shop.totalPackets = shop.availablePackets = packets;
+      if (dispatch.dispatchLoss) {
+        const good = dispatch.bulkStock ? weight : packets;
+        dispatch.dispatchLoss.actualQty = good;
+        dispatch.dispatchLoss.expectedQty = good + dispatch.dispatchLoss.wastageQty + dispatch.dispatchLoss.differenceQty;
+      }
+      await stock.save();
+      await shop.save();
+    }
     if (driverId !== undefined) dispatch.driverId = driverId;
     if (driverName !== undefined) dispatch.driverName = driverName;
     if (driverMobileNumber !== undefined) dispatch.driverMobileNumber = driverMobileNumber;
@@ -293,6 +361,9 @@ exports.updateDispatch = async (req, res) => {
     if (driverRatePerKg !== undefined) dispatch.driverRatePerKg = Number(driverRatePerKg) || 0;
     if (driverRateUnit !== undefined) dispatch.driverRateUnit = driverRateUnit;
     if (driverFreightTotal !== undefined) dispatch.driverFreightTotal = Number(driverFreightTotal) || 0;
+    else if (driverRatePerKg !== undefined || driverRateUnit !== undefined || weightDispatched !== undefined || packetsDispatched !== undefined) {
+      dispatch.driverFreightTotal = Number((dispatch.weightToDispatchKg * dispatch.driverRatePerKg / (dispatch.driverRateUnit === 'paise' ? 100 : 1)).toFixed(2));
+    }
     if (dispatchId && dispatchId.trim() !== dispatch.dispatchId) {
       const oldId = dispatch.dispatchId;
       const newId = dispatchId.trim();
@@ -312,8 +383,10 @@ exports.updateDispatch = async (req, res) => {
       );
     }
     await dispatch.save();
+    await syncDispatchLoss(dispatch);
     res.json(dispatch);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -322,6 +395,10 @@ exports.deleteDispatch = async (req, res) => {
   try {
     const dispatch = await PackagingDispatch.findById(req.params.id);
     if (!dispatch) return res.status(404).json({ message: 'Dispatch not found' });
+    const shop = await ShopStock.findOne({ dispatchId: dispatch._id });
+    if (dispatch.isReceivedAtShop || dispatch.status === 'RECEIVED' || !ownsPendingStock(dispatch, shop)) {
+      return res.status(409).json({ message: 'Only an unused, unreceived challan with its own stock batch can be deleted' });
+    }
 
     // Restore ReadyStock
     if (dispatch.readyStockId) {
@@ -334,14 +411,15 @@ exports.deleteDispatch = async (req, res) => {
         // Packets written off with this dispatch go back too
         const lost = (Number(dispatch.dispatchLoss?.wastageQty) || 0) + (Number(dispatch.dispatchLoss?.differenceQty) || 0);
         if (lost > 0) {
-          const lostKg = (lost * dispatch.packetSizeGrams) / 1000;
-          readyStock.availablePackets += lost;
+          const lostKg = dispatch.bulkStock ? lost : (lost * dispatch.packetSizeGrams) / 1000;
+          const lostPackets = dispatch.lostPacketEquivalent ?? lost;
+          readyStock.availablePackets += lostPackets;
           readyStock.availableWeightKg += lostKg;
-          readyStock.lostPackets = Math.max(0, (readyStock.lostPackets || 0) - lost);
+          readyStock.lostPackets = Math.max(0, (readyStock.lostPackets || 0) - lostPackets);
           readyStock.lostWeightKg = Math.max(0, (readyStock.lostWeightKg || 0) - lostKg);
         }
         await readyStock.save();
-      }
+      } else return res.status(409).json({ message: 'Source batch is missing' });
     }
 
     // Remove synced ShopStock
@@ -351,6 +429,7 @@ exports.deleteDispatch = async (req, res) => {
     await removeLoss(dispatch._id); // both dispatch and store-receive entries
     res.json({ message: 'Dispatch deleted and stock restored' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };

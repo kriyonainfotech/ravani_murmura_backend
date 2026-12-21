@@ -39,6 +39,9 @@ exports.createDispatch = async (req, res) => {
     const stock = await Stock.findById(stockId);
     if (!stock) return res.status(404).json({ message: 'Stock not found' });
     
+    if (!Number.isFinite(Number(sentQuantity)) || Number(sentQuantity) <= 0 || !Number.isSafeInteger(Number(packagingRollQuantity ?? 0)) || Number(packagingRollQuantity ?? 0) < 0) {
+      return res.status(400).json({ message: 'Enter positive weight and a whole roll count' });
+    }
     if (stock.remainingQuantity < sentQuantity) {
       return res.status(400).json({ message: 'Insufficient stock quantity' });
     }
@@ -77,6 +80,7 @@ exports.createDispatch = async (req, res) => {
 
     res.status(201).json(newRequest);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -92,6 +96,7 @@ exports.getRequests = async (req, res) => {
       .populate('targetPanelId', 'name email');
     res.status(200).json(requests);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -102,6 +107,7 @@ exports.getRequestById = async (req, res) => {
     if (!request) return res.status(404).json({ message: 'Request not found' });
     res.status(200).json(request);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -109,11 +115,19 @@ exports.getRequestById = async (req, res) => {
 exports.receiveRequest = async (req, res) => {
   try {
     const { shortageReason, rawLoss, rollLoss } = req.body;
-    const receivedQuantity = Number(req.body.receivedQuantity) || 0;
-    const receivedPackagingRollQuantity = Number(req.body.receivedPackagingRollQuantity) || 0;
+    const receivedQuantity = Number(req.body.receivedQuantity ?? 0);
+    const receivedPackagingRollQuantity = Number(req.body.receivedPackagingRollQuantity ?? 0);
 
     const request = await PackagingRequest.findById(req.params.id);
     if (!request) return res.status(404).json({ message: 'Request not found' });
+    if (req.user?.role === 'packaging' && String(request.targetPanelId) !== String(req.user.id)) {
+      return res.status(403).json({ message: 'This transfer belongs to another packaging panel' });
+    }
+    if (!Number.isFinite(receivedQuantity) || receivedQuantity < 0 || receivedQuantity > request.sentQuantity ||
+        !Number.isSafeInteger(receivedPackagingRollQuantity) || receivedPackagingRollQuantity < 0 ||
+        receivedPackagingRollQuantity > (request.packagingRollQuantity || 0)) {
+      return res.status(400).json({ message: 'Received weight and rolls must be between zero and the quantities sent' });
+    }
 
     if (request.status !== 'IN_TRANSIT') {
       return res.status(400).json({ message: 'Request is already received' });
@@ -149,6 +163,7 @@ exports.receiveRequest = async (req, res) => {
     await syncTransferLoss(request);
 
     const stock = await Stock.findById(request.stockId);
+    if (!stock || stock.inTransitQuantity + 1e-8 < request.sentQuantity) return res.status(409).json({ message: 'Reconcile the source batch before confirming receipt' });
     if (stock) {
       // Damaged material / rolls received are not usable, so they never enter the godown
       stock.inTransitQuantity -= request.sentQuantity;
@@ -159,6 +174,7 @@ exports.receiveRequest = async (req, res) => {
 
     res.status(200).json(request);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -170,12 +186,24 @@ exports.deleteRequest = async (req, res) => {
     const stock = await Stock.findById(request.stockId);
     if (stock) {
       if (request.status === 'IN_TRANSIT') {
+        if (stock.inTransitQuantity + 1e-8 < request.sentQuantity) {
+          return res.status(409).json({ message: 'Reconcile the in-transit quantity before deleting this transfer' });
+        }
         stock.inTransitQuantity -= request.sentQuantity;
         stock.remainingQuantity += request.sentQuantity;
       } else {
         // If it was already received
-        stock.packagingGodownQuantity -= (request.receivedQuantity || 0) - (request.rawLoss?.wastageQty || 0);
-        stock.packagingRollQuantity -= (request.receivedPackagingRollQuantity || 0) - (request.rollLoss?.wastageQty || 0);
+        const usable = (request.receivedQuantity || 0) - (request.rawLoss?.wastageQty || 0);
+        const rolls = (request.receivedPackagingRollQuantity || 0) - (request.rollLoss?.wastageQty || 0);
+        const activeRolls = await require('../models/MachineRun').find({
+          productName: stock.productName, status: { $in: ['RUNNING', 'PAUSED'] }
+        });
+        if (stock.packagingGodownQuantity - stock.packagingGodownReservedQuantity + 1e-8 < usable ||
+            stock.packagingRollQuantity - activeRolls.reduce((sum, run) => sum + (run.mountedRolls?.length || 0), 0) < rolls) {
+          return res.status(409).json({ message: 'This transfer is already used or reserved by production' });
+        }
+        stock.packagingGodownQuantity -= usable;
+        stock.packagingRollQuantity -= rolls;
         stock.remainingQuantity += request.sentQuantity;
       }
       await stock.save();
@@ -185,15 +213,17 @@ exports.deleteRequest = async (req, res) => {
     await removeLoss(request._id);
     res.status(200).json({ message: 'Request deleted successfully' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
 
 exports.getGodownStock = async (req, res) => {
   try {
-    const stock = await Stock.find({ packagingGodownQuantity: { $gt: 0 } });
+    const stock = await Stock.find({ $or: [{ packagingGodownQuantity: { $gt: 0 } }, { packagingRollQuantity: { $gt: 0 } }] });
     res.status(200).json(stock);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -208,6 +238,7 @@ exports.getGodownHistory = async (req, res) => {
     }).sort({ updatedAt: -1 });
     res.status(200).json(stock);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };

@@ -70,11 +70,9 @@ const purchasePaymentError = (payment, due) => {
 // Money in an account right now: opening + collections received in it - expenses paid from it
 const accountBalance = async (name) => {
   const Account = require('../models/Account');
-  const [saved, ins, outs] = await Promise.all([
-    Account.findOne({ name }),
-    Payment.aggregate([{ $match: { account: name } }, { $group: { _id: null, total: { $sum: '$amount' } } }]),
-    Expense.aggregate([{ $match: { paidFrom: name } }, { $group: { _id: null, total: { $sum: '$amount' } } }])
-  ]);
+  const saved = await Account.findOne({ name });
+  const ins = await Payment.aggregate([{ $match: { account: name } }, { $group: { _id: null, total: { $sum: '$amount' } } }]);
+  const outs = await Expense.aggregate([{ $match: { paidFrom: name } }, { $group: { _id: null, total: { $sum: '$amount' } } }]);
   return round2((saved?.openingBalance || 0) + (ins[0]?.total || 0) - (outs[0]?.total || 0));
 };
 
@@ -82,6 +80,8 @@ const accountBalance = async (name) => {
 const fundsError = async (paidFrom, amount) => {
   const amt = round2(amount);
   if (!(amt > 0)) return null;
+  // Serialize debit checks for the same account within the caller's transaction.
+  await require('../models/Account').findOneAndUpdate({ name: paidFrom }, { $inc: { ledgerRevision: 1 } }, { upsert: true, setDefaultsOnInsert: false });
   const balance = await accountBalance(paidFrom);
   if (amt > balance + 0.005) {
     return `${paidFrom} has only ₹${balance}. Pay from another account, pay less, or add money to ${paidFrom} (opening balance).`;

@@ -10,6 +10,9 @@ const packagingDispatchSchema = new mongoose.Schema({
   packetSizeGrams: { type: Number, required: true },
   packetsToDispatch: { type: Number, required: true },
   weightToDispatchKg: { type: Number, required: true },
+  quantityUnit: { type: String, enum: ['theli', 'kg', 'gram'], default: 'theli' },
+  bulkStock: { type: Boolean, default: false },
+  lostPacketEquivalent: { type: Number },
   destinationStore: { type: String, required: true },
   destinationAddress: { type: String },
   // Transport details are optional (the form fills them from the last dispatch)
@@ -29,6 +32,7 @@ const packagingDispatchSchema = new mongoose.Schema({
   dispatchLoss: { type: lossSplitSchema, default: undefined },
   // What the store actually received
   receivedPackets: { type: Number },
+  receivedWeightKg: { type: Number },
   receiveLoss: { type: lossSplitSchema, default: undefined },
   status: { type: String, enum: ['PREPARED', 'DISPATCHED', 'DELIVERED', 'RECEIVED'], default: 'DISPATCHED' },
   dispatchedAt: { type: Date, default: Date.now },

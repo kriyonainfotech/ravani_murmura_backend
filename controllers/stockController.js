@@ -1,4 +1,5 @@
 const Stock = require('../models/Stock');
+const { hasStockUsage } = require('../utils/stockUsage');
 const ReadyStock = require('../models/ReadyStock');
 const { costForReadyStock } = require('../utils/costing');
 
@@ -56,10 +57,12 @@ exports.updateStock = async (req, res) => {
 exports.deleteStock = async (req, res) => {
   try {
     const { id } = req.params;
-    const deletedStock = await Stock.findByIdAndDelete(id);
+    const deletedStock = await Stock.findById(id);
     if (!deletedStock) {
       return res.status(404).json({ message: 'Stock batch not found' });
     }
+    if (await hasStockUsage(deletedStock)) return res.status(409).json({ message: 'Reverse linked transfers and runs before deleting this stock batch' });
+    await Stock.findByIdAndDelete(id);
     res.status(200).json({ message: 'Stock batch deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: 'Error deleting stock batch', error: error.message });

@@ -6,6 +6,7 @@ const readyStockSchema = new mongoose.Schema({
   totalPackets: { type: Number, default: 0 },
   totalWeightKg: { type: Number, default: 0 },
   productionBatchId: { type: String, required: true, unique: true },
+  selectedCostPerKg: { type: Number },
   machineRunId: { type: mongoose.Schema.Types.ObjectId, ref: 'MachineRun', required: true },
   stockBatchId: { type: String },
   costingUnit: { type: String, enum: ['theli', 'kg', 'gram'], default: 'theli' },

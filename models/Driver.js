@@ -5,6 +5,7 @@ const driverAdvanceSchema = new mongoose.Schema({
   date: { type: Date, default: Date.now },
   paymentMode: { type: String, default: 'Cash' }, // Cash, UPI, Bank Transfer
   paidFrom: { type: String, default: '' },
+  linkedExpenseId: { type: String, default: '' },
   reference: { type: String, default: '' },
   notes: { type: String, default: '' },
   givenBy: { type: String, default: 'Admin' },

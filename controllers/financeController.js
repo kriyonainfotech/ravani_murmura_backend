@@ -12,13 +12,8 @@ const {
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const isPurchaseCategory = (c) => String(c || '').trim().toLowerCase() === 'purchase';
 
-// ?from=YYYY-MM-DD&to=YYYY-MM-DD -> mongo date filter (either side optional)
-const dateRange = ({ from, to }) => {
-  const range = {};
-  if (from) range.$gte = new Date(new Date(from).setHours(0, 0, 0, 0));
-  if (to) range.$lte = new Date(new Date(to).setHours(23, 59, 59, 999));
-  return Object.keys(range).length ? range : null;
-};
+const { dateRange: businessDateRange } = require('../utils/businessDate');
+const dateRange = ({ from, to }) => from || to ? businessDateRange(from, to) : null;
 
 const saleRow = (s) => {
   const total = Number(s.finalAmount) || 0;
@@ -91,6 +86,7 @@ exports.getSaleBook = async (req, res) => {
     const rows = filterRows(sales.map(saleRow), req.query);
     res.json({ bills: rows, totals: totalsOf(rows) });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error loading sale book', error: error.message });
   }
 };
@@ -103,6 +99,7 @@ exports.getPurchaseBook = async (req, res) => {
     const rows = filterRows(purchases.map(purchaseRow), req.query);
     res.json({ bills: rows, totals: totalsOf(rows) });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error loading purchase bills', error: error.message });
   }
 };
@@ -155,6 +152,7 @@ exports.getPartyDues = async (req, res) => {
       }
     });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error loading party dues', error: error.message });
   }
 };
@@ -188,6 +186,7 @@ exports.getPayments = async (req, res) => {
       totals: { count: payments.length, amount: round2(payments.reduce((a, p) => a + p.amount, 0)), byMode, byAccount }
     });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error loading collections', error: error.message });
   }
 };
@@ -231,6 +230,7 @@ exports.createPayment = async (req, res) => {
 
     res.status(201).json(payment);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error saving collection', error: error.message });
   }
 };
@@ -252,6 +252,7 @@ exports.deletePayment = async (req, res) => {
     await Payment.findByIdAndDelete(payment._id);
     res.json({ message: 'Collection deleted' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error deleting collection', error: error.message });
   }
 };
@@ -284,6 +285,7 @@ exports.getAccounts = async (req, res) => {
       openingSet: openings.length > 0
     });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error loading account balances', error: error.message });
   }
 };
@@ -317,6 +319,7 @@ exports.getAccountLedger = async (req, res) => {
     });
     res.json({ name, opening, openingDate: saved?.openingDate || null, balance, entries: rows.reverse() });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error loading account history', error: error.message });
   }
 };
@@ -343,6 +346,7 @@ exports.setOpeningBalances = async (req, res) => {
     )));
     res.json({ message: 'Opening balances saved' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error saving opening balances', error: error.message });
   }
 };
@@ -357,6 +361,7 @@ exports.getExpenseCategories = async (req, res) => {
     used.forEach(c => { if (c && !all.some(a => a.toLowerCase() === c.toLowerCase())) all.push(c); });
     res.json({ categories: all, accounts: ACCOUNTS });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error loading expense categories', error: error.message });
   }
 };
@@ -387,6 +392,7 @@ exports.getExpenses = async (req, res) => {
       totals: { count: expenses.length, amount: round2(expenses.reduce((a, e) => a + e.amount, 0)), bySource, byCategory }
     });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error loading expenses', error: error.message });
   }
 };
@@ -428,6 +434,7 @@ exports.createExpense = async (req, res) => {
     });
     res.status(201).json(expense);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error saving expense', error: error.message });
   }
 };
@@ -437,6 +444,11 @@ exports.deleteExpense = async (req, res) => {
   try {
     const expense = await Expense.findById(req.params.id);
     if (!expense) return res.status(404).json({ message: 'Expense not found' });
+    if (await require('../models/Advance').exists({ linkedExpenseId: expense.expenseId }) ||
+        await require('../models/Payroll').exists({ 'payments.linkedExpenseId': expense.expenseId }) ||
+        await require('../models/Driver').exists({ 'advances.linkedExpenseId': expense.expenseId })) {
+      return res.status(409).json({ message: 'Reverse this linked expense from its original payroll or advance record' });
+    }
     if (expense.purchase) {
       const purchase = await Purchase.findById(expense.purchase);
       if (purchase) {
@@ -447,6 +459,7 @@ exports.deleteExpense = async (req, res) => {
     await Expense.findByIdAndDelete(expense._id);
     res.json({ message: 'Expense deleted' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error deleting expense', error: error.message });
   }
 };

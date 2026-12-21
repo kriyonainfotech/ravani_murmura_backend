@@ -8,17 +8,19 @@ const PackagingDispatch = require('../models/PackagingDispatch');
 
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
-const dayKey = (d) => {
-  const x = new Date(d);
-  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
-};
+const { dayKey, startOfDay, addDays } = require('../utils/businessDate');
+const { storeNameFor } = require('../utils/storeScope');
+const isPacketStock = stock => !['kg', 'gram'].includes(stock.costingUnit);
+const readyAvailable = { $or: [{ availablePackets: { $gt: 0 } }, { availableWeightKg: { $gt: 0 } }] };
+const stockValue = stock => isPacketStock(stock)
+  ? (stock.availablePackets || 0) * (stock.costPerPacket || 0)
+  : (stock.availableWeightKg || 0) * (stock.costPerKg || 0);
+const soldPackets = line => (line.soldUnit || line.rateType || 'theli') === 'theli' ? Number(line.quantityTheli) || 0 : 0;
 
-// Dashboard numbers. With ?storeName=X only that store's sales and stock are counted
-// (store panel); without it the whole business is shown (super admin).
 exports.getDashboard = async (req, res) => {
   try {
-    const storeName = (req.query.storeName || '').trim();
-    const isStore = !!storeName && storeName !== 'All';
+    const storeName = (storeNameFor(req, req.query.storeName) || '').trim();
+    const isStore = req.user?.role === 'store' || (!!storeName && storeName !== 'All');
     const storeRe = isStore ? new RegExp('^' + escapeRegex(storeName) + '$', 'i') : null;
     // A store only counts the bill lines sold out of its own stock
     // (older bills have no store name on the line, so match them by the store stock they came from)
@@ -26,11 +28,10 @@ exports.getDashboard = async (req, res) => {
     const storeStockSet = new Set(storeStockIds.map(String));
     const itemInScope = (it) => !isStore || storeRe.test(it.storeName || '') || storeStockSet.has(String(it.inventorySourceId));
 
-    const now = new Date();
-    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const startMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const start7 = new Date(startToday);
-    start7.setDate(start7.getDate() - 6);
+    const todayKey = dayKey(new Date());
+    const startToday = startOfDay(todayKey);
+    const startMonth = startOfDay(todayKey.slice(0, 7) + '-01');
+    const start7 = addDays(startToday, -6);
     const since = start7 < startMonth ? start7 : startMonth;
 
     const saleScope = isStore ? { $or: [{ 'items.storeName': storeRe }, { 'items.inventorySourceId': { $in: storeStockIds } }] } : {};
@@ -42,14 +43,14 @@ exports.getDashboard = async (req, res) => {
 
     // Amount / profit of a sale within scope (whole bill for admin, own lines for a store)
     const totalsOf = (sale) => {
-      if (!isStore) return { amount: sale.finalAmount || 0, profit: sale.totalProfit || 0, theli: sale.totalTheli || 0 };
+      if (!isStore) return { amount: sale.finalAmount || 0, profit: sale.totalProfit || 0, theli: (sale.items || []).reduce((a, it) => a + soldPackets(it), 0) };
       const lines = (sale.items || []).filter(itemInScope);
       const amount = lines.reduce((a, it) => a + (it.itemAmount || 0), 0);
       const cost = lines.reduce((a, it) => a + (it.itemCost || 0), 0);
       // Share the bill discount over the store's lines
       const share = sale.subTotal > 0 ? amount / sale.subTotal : 0;
       const net = amount - (sale.discount || 0) * share;
-      return { amount: net, profit: net - cost, theli: lines.reduce((a, it) => a + (it.quantityTheli || 0), 0) };
+      return { amount: net, profit: net - cost, theli: lines.reduce((a, it) => a + soldPackets(it), 0) };
     };
 
     const sum = (list) => list.reduce((a, s) => {
@@ -66,8 +67,7 @@ exports.getDashboard = async (req, res) => {
     // Last 7 days, one entry per day (days without sales stay at 0)
     const trend = [];
     for (let i = 0; i < 7; i++) {
-      const d = new Date(start7);
-      d.setDate(d.getDate() + i);
+      const d = addDays(start7, i);
       trend.push({ date: dayKey(d), amount: 0, bills: 0 });
     }
     periodSales.forEach(s => {
@@ -83,7 +83,7 @@ exports.getDashboard = async (req, res) => {
     monthSales.forEach(s => (s.items || []).filter(itemInScope).forEach(it => {
       const key = `${it.productName}|${it.packetSizeGrams}`;
       const p = productMap.get(key) || { productName: it.productName, packetSizeGrams: it.packetSizeGrams, theli: 0, amount: 0, profit: 0 };
-      p.theli += it.quantityTheli || 0;
+      p.theli += soldPackets(it);
       p.amount += it.itemAmount || 0;
       p.profit += it.itemProfit || 0;
       productMap.set(key, p);
@@ -92,19 +92,19 @@ exports.getDashboard = async (req, res) => {
       .map(p => ({ ...p, amount: round2(p.amount), profit: round2(p.profit) }));
 
     // Ready theli at the store(s)
-    const shopStocks = await ShopStock.find({ ...(isStore ? { storeName: storeRe } : {}), availablePackets: { $gt: 0 } }).lean();
+    const shopStocks = await ShopStock.find({ ...(isStore ? { storeName: storeRe } : {}), ...readyAvailable, dispatchId: { $nin: await PackagingDispatch.distinct('_id', { isReceivedAtShop: { $ne: true }, status: { $ne: 'RECEIVED' } }) } }).lean();
     const shopByProduct = new Map();
     shopStocks.forEach(s => {
       const key = `${s.productType}|${s.packetSizeGrams}`;
       const p = shopByProduct.get(key) || { productName: s.productType, packetSizeGrams: s.packetSizeGrams, packets: 0, weightKg: 0 };
-      p.packets += s.availablePackets || 0;
+      p.packets += isPacketStock(s) ? s.availablePackets || 0 : 0;
       p.weightKg += s.availableWeightKg || 0;
       shopByProduct.set(key, p);
     });
     const storeStock = {
-      packets: shopStocks.reduce((a, s) => a + (s.availablePackets || 0), 0),
+      packets: shopStocks.reduce((a, s) => a + (isPacketStock(s) ? s.availablePackets || 0 : 0), 0),
       weightKg: round2(shopStocks.reduce((a, s) => a + (s.availableWeightKg || 0), 0)),
-      value: round2(shopStocks.reduce((a, s) => a + (s.availablePackets || 0) * (s.costPerPacket || 0), 0)),
+      value: round2(shopStocks.reduce((a, s) => a + stockValue(s), 0)),
       products: [...shopByProduct.values()].sort((a, b) => a.packets - b.packets)
     };
 
@@ -144,7 +144,7 @@ exports.getDashboard = async (req, res) => {
     if (!isStore) {
       const [stocks, readyStocks, pendingPurchases, activeRuns] = await Promise.all([
         Stock.find().lean(),
-        ReadyStock.find({ availablePackets: { $gt: 0 } }).lean(),
+        ReadyStock.find(readyAvailable).lean(),
         Purchase.find({ status: 'Pending' }).lean(),
         MachineRun.countDocuments({ status: { $in: ['RUNNING', 'PAUSED'] } })
       ]);
@@ -158,9 +158,9 @@ exports.getDashboard = async (req, res) => {
           .slice(0, 5)
       };
       result.readyStock = {
-        packets: readyStocks.reduce((a, s) => a + (s.availablePackets || 0), 0),
+        packets: readyStocks.reduce((a, s) => a + (isPacketStock(s) ? s.availablePackets || 0 : 0), 0),
         weightKg: round2(readyStocks.reduce((a, s) => a + (s.availableWeightKg || 0), 0)),
-        value: round2(readyStocks.reduce((a, s) => a + (s.availablePackets || 0) * (s.costPerPacket || 0), 0))
+        value: round2(readyStocks.reduce((a, s) => a + stockValue(s), 0))
       };
       result.pendingPurchases = {
         count: pendingPurchases.length,
@@ -175,7 +175,7 @@ exports.getDashboard = async (req, res) => {
         const name = s.sellFrom === 'Packaging Godown' ? 'Packaging Godown' : (it.storeName || shopNames.get(String(it.inventorySourceId)) || 'Shop');
         const st = storeMap.get(name) || { name, amount: 0, theli: 0 };
         st.amount += it.itemAmount || 0;
-        st.theli += it.quantityTheli || 0;
+        st.theli += soldPackets(it);
         storeMap.set(name, st);
       }));
       result.storeSales = [...storeMap.values()].sort((a, b) => b.amount - a.amount).map(s => ({ ...s, amount: round2(s.amount) }));
@@ -194,11 +194,10 @@ exports.getPackagingDashboard = async (req, res) => {
     const Machine = require('../models/Machine');
     const { panelId } = req.query;
 
-    const now = new Date();
-    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const startMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const start7 = new Date(startToday);
-    start7.setDate(start7.getDate() - 6);
+    const todayKey = dayKey(new Date());
+    const startToday = startOfDay(todayKey);
+    const startMonth = startOfDay(todayKey.slice(0, 7) + '-01');
+    const start7 = addDays(startToday, -6);
     const since = start7 < startMonth ? start7 : startMonth;
 
     const [requests, godown, machines, activeRuns, doneRuns, readyStocks, dispatches] = await Promise.all([
@@ -207,27 +206,26 @@ exports.getPackagingDashboard = async (req, res) => {
       Machine.find().sort({ code: 1 }).lean(),
       MachineRun.find({ status: { $in: ['RUNNING', 'PAUSED'] } }).lean(),
       MachineRun.find({ status: 'COMPLETED', endTime: { $gte: since } }).lean(),
-      ReadyStock.find({ availablePackets: { $gt: 0 } }).lean(),
+      ReadyStock.find(readyAvailable).lean(),
       PackagingDispatch.find({ dispatchedAt: { $gte: since } }).sort({ dispatchedAt: -1 }).lean()
     ]);
 
     // Production per day for the last 7 days (theli packed)
     const trend = [];
     for (let i = 0; i < 7; i++) {
-      const d = new Date(start7);
-      d.setDate(d.getDate() + i);
+      const d = addDays(start7, i);
       trend.push({ date: dayKey(d), amount: 0, bills: 0 });
     }
     doneRuns.forEach(r => {
       const day = trend.find(t => t.date === dayKey(r.endTime));
       if (day) {
-        day.amount += r.totalReadyPackets || 0;
+        day.amount += (r.costingUnit || 'theli') === 'theli' ? r.totalReadyPackets || 0 : 0;
         day.bills += 1;
       }
     });
 
     const sumRuns = (list) => list.reduce((a, r) => ({
-      theli: a.theli + (r.totalReadyPackets || 0),
+      theli: a.theli + ((r.costingUnit || 'theli') === 'theli' ? r.totalReadyPackets || 0 : 0),
       readyKg: a.readyKg + (r.readyWeightKg || 0),
       rawKg: a.rawKg + (r.actualRawConsumed || 0),
       wastageKg: a.wastageKg + (r.wastageWeightKg || 0),
@@ -256,7 +254,7 @@ exports.getPackagingDashboard = async (req, res) => {
     readyStocks.forEach(s => {
       const key = `${s.productType}|${s.packetSizeGrams}`;
       const p = readyMap.get(key) || { productName: s.productType, packetSizeGrams: s.packetSizeGrams, packets: 0, weightKg: 0 };
-      p.packets += s.availablePackets || 0;
+      p.packets += isPacketStock(s) ? s.availablePackets || 0 : 0;
       p.weightKg += s.availableWeightKg || 0;
       readyMap.set(key, p);
     });
@@ -295,7 +293,7 @@ exports.getPackagingDashboard = async (req, res) => {
         wastagePct: month.rawKg > 0 ? round2((month.wastageKg / month.rawKg) * 100) : 0
       },
       ready: {
-        packets: readyStocks.reduce((a, s) => a + (s.availablePackets || 0), 0),
+        packets: readyStocks.reduce((a, s) => a + (isPacketStock(s) ? s.availablePackets || 0 : 0), 0),
         weightKg: round2(readyStocks.reduce((a, s) => a + (s.availableWeightKg || 0), 0)),
         products: [...readyMap.values()].sort((a, b) => b.packets - a.packets).map(p => ({ ...p, weightKg: round2(p.weightKg) }))
       },

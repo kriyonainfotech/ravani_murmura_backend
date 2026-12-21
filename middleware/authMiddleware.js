@@ -55,4 +55,9 @@ const protectSuperAdmin = (req, res, next) => {
   protect(req, res, finish);
 };
 
-module.exports = { protect, protectSuperAdmin };
+const allowRoles = (...roles) => (req, res, next) => {
+  if (!roles.includes(req.user?.role)) return res.status(403).json({ message: 'This action is unavailable for your role' });
+  next();
+};
+
+module.exports = { protect, protectSuperAdmin, allowRoles };

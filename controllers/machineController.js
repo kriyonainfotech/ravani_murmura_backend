@@ -2,7 +2,10 @@ const MachineRun = require('../models/MachineRun');
 const Stock = require('../models/Stock');
 const ReadyStock = require('../models/ReadyStock');
 const Machine = require('../models/Machine');
-const { findSetting, batchCostsOf, calcTheliCost } = require('../utils/costing');
+const PackagingDispatch = require('../models/PackagingDispatch');
+const Sale = require('../models/Sale');
+const { Types } = require('mongoose');
+const { findSetting, costForAllocations, recalcReadyStock } = require('../utils/costing');
 const { buildSplit, resplit, splitSummary, recordLoss, removeLoss } = require('../utils/lossLedger');
 
 // Stage 3 of the loss ledger: raw material used vs ready weight packed
@@ -17,6 +20,53 @@ const syncProductionLoss = async (run) => {
 
 // A run is "active" while it is running or paused
 const ACTIVE_STATUSES = ['RUNNING', 'PAUSED'];
+const roundKg = value => Number(value.toFixed(3));
+const stockProduct = name => new RegExp(`^${String(name || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+const validKg = value => Number.isFinite(value) && value >= 0 && Math.abs(roundKg(value) - value) < 1e-8;
+
+// Apply actual movements using this run's reservations first and then unreserved stock.
+const consumeForRun = async (run, stocks, rawKg, rolls, releaseReservations) => {
+  const planned = new Map((run.batchAllocations || []).map(a => [String(a.stockId), Number(a.quantity) || 0]));
+  if (!planned.size && run.stockId) planned.set(String(run.stockId), Number(run.plannedRawQuantity) || 0);
+  const ordered = [...stocks].sort((a, b) => Number(planned.has(String(b._id))) - Number(planned.has(String(a._id))));
+  let rawLeft = rawKg;
+  let rollsLeft = rolls;
+  const actual = [];
+  for (const stock of ordered) {
+    const ownReserved = releaseReservations ? planned.get(String(stock._id)) || 0 : 0;
+    const reserved = Math.max(0, (stock.packagingGodownReservedQuantity || 0) - ownReserved);
+    const free = Math.max(0, stock.packagingGodownQuantity - reserved);
+    const quantity = roundKg(Math.min(free, rawLeft));
+    const usedRolls = Math.min(stock.packagingRollQuantity || 0, rollsLeft);
+    if (ownReserved > 0 || quantity > 0 || usedRolls > 0) {
+      stock.packagingGodownReservedQuantity = reserved;
+      stock.packagingGodownQuantity = roundKg(stock.packagingGodownQuantity - quantity);
+      stock.packagingGodownConsumedQuantity = roundKg((stock.packagingGodownConsumedQuantity || 0) + quantity);
+      stock.packagingRollQuantity -= usedRolls;
+      stock.packagingRollConsumedQuantity = (stock.packagingRollConsumedQuantity || 0) + usedRolls;
+      await stock.save();
+    }
+    if (quantity > 0 || usedRolls > 0) actual.push({ stockId: stock._id, batchId: stock.batchId, quantity, rolls: usedRolls, purchaseRate: stock.purchaseRate || 0 });
+    rawLeft = roundKg(rawLeft - quantity);
+    rollsLeft -= usedRolls;
+  }
+  return rawLeft > 0 || rollsLeft > 0 ? null : actual;
+};
+
+const restoreConsumed = async (run) => {
+  const recorded = run.consumedAllocations;
+  if (!recorded) return false;
+  for (const allocation of recorded) {
+    const stock = await Stock.findById(allocation.stockId);
+    if (!stock) return false;
+    stock.packagingGodownQuantity = roundKg(stock.packagingGodownQuantity + allocation.quantity);
+    stock.packagingGodownConsumedQuantity = roundKg(Math.max(0, stock.packagingGodownConsumedQuantity - allocation.quantity));
+    stock.packagingRollQuantity += allocation.rolls;
+    stock.packagingRollConsumedQuantity = Math.max(0, stock.packagingRollConsumedQuantity - allocation.rolls);
+    await stock.save();
+  }
+  return true;
+};
 
 // Close an open pause (used on resume / complete / cancel)
 const closeOpenPause = (run) => {
@@ -27,9 +77,12 @@ const closeOpenPause = (run) => {
 exports.startMachine = async (req, res) => {
   try {
     const { machineNumber, stockId, productName, plannedRawQuantity, operatorName, notes } = req.body;
+    if (!validKg(Number(plannedRawQuantity)) || Number(plannedRawQuantity) <= 0 || !String(operatorName || '').trim()) {
+      return res.status(400).json({ message: 'Enter an operator and positive raw weight in whole grams' });
+    }
 
-    const machine = await Machine.findOne({ code: String(machineNumber) });
-    if (machine && !machine.isActive) return res.status(400).json({ message: `${machine.name} is turned off in Settings` });
+    const machine = await Machine.findOneAndUpdate({ code: String(machineNumber), isActive: true }, { $inc: { __v: 1 } });
+    if (!machine) return res.status(400).json({ message: 'Select an active machine from Settings' });
     const busy = await MachineRun.findOne({ machineNumber: String(machineNumber), status: { $in: ACTIVE_STATUSES } });
     if (busy) return res.status(400).json({ message: `${machine ? machine.name : 'Machine ' + machineNumber} already has a run in progress (${busy.runId})` });
 
@@ -51,11 +104,17 @@ exports.startMachine = async (req, res) => {
     }
 
     if (targetStocks.length === 0) return res.status(404).json({ message: 'No available stock found for selected product' });
+    const product = targetStocks[0].productName;
+    const rollStocks = await Stock.find({ productName: stockProduct(product), packagingRollQuantity: { $gt: 0 } });
+    const productRuns = await MachineRun.find({ productName: stockProduct(product), status: { $in: ACTIVE_STATUSES } });
+    const freeRolls = rollStocks.reduce((sum, stock) => sum + stock.packagingRollQuantity, 0)
+      - productRuns.reduce((sum, run) => sum + (run.mountedRolls?.length || 0), 0);
+    if (freeRolls < 1) return res.status(400).json({ message: 'Load at least one available packing roll before starting' });
 
     // Validate quantities across available batches
     const totalAvailableRaw = targetStocks.reduce((sum, s) => sum + Math.max(0, s.packagingGodownQuantity - (s.packagingGodownReservedQuantity || 0)), 0);
 
-    if (totalAvailableRaw < plannedRawQuantity) return res.status(400).json({ message: `Insufficient raw material in Godown. Available: ${totalAvailableRaw} KG` });
+    if (roundKg(totalAvailableRaw) < plannedRawQuantity) return res.status(400).json({ message: `Insufficient raw material in Godown. Available: ${roundKg(totalAvailableRaw)} KG` });
 
     // Allocate & reserve planned quantity across batches via FIFO
     let remainingToReserve = plannedRawQuantity;
@@ -63,8 +122,8 @@ exports.startMachine = async (req, res) => {
     for (const s of targetStocks) {
       const free = Math.max(0, s.packagingGodownQuantity - (s.packagingGodownReservedQuantity || 0));
       if (free <= 0) continue;
-      const take = Math.min(free, remainingToReserve);
-      s.packagingGodownReservedQuantity = (s.packagingGodownReservedQuantity || 0) + take;
+      const take = roundKg(Math.min(free, remainingToReserve));
+      s.packagingGodownReservedQuantity = roundKg((s.packagingGodownReservedQuantity || 0) + take);
       await s.save();
       batchAllocations.push({
         stockId: s._id,
@@ -72,12 +131,12 @@ exports.startMachine = async (req, res) => {
         quantity: take,
         purchaseRate: s.purchaseRate || 0
       });
-      remainingToReserve -= take;
+      remainingToReserve = roundKg(remainingToReserve - take);
       if (remainingToReserve <= 0) break;
     }
 
-    const primaryStock = targetStocks[0];
-    const runId = `RUN-${Date.now()}`;
+    const primaryStock = targetStocks.find(s => String(s._id) === String(batchAllocations[0].stockId));
+    const runId = `RUN-${new Types.ObjectId()}`;
     const allBatchIds = batchAllocations.map(b => b.batchId).join(', ');
 
     const newRun = new MachineRun({
@@ -99,6 +158,7 @@ exports.startMachine = async (req, res) => {
     await newRun.save();
     res.status(201).json(newRun);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -108,6 +168,7 @@ exports.getActiveRuns = async (req, res) => {
     const runs = await MachineRun.find({ status: { $in: ACTIVE_STATUSES } }).populate('stockId', 'costingUnit').sort({ startTime: -1 });
     res.status(200).json(runs);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -117,6 +178,7 @@ exports.getRunHistory = async (req, res) => {
     const runs = await MachineRun.find({ status: { $nin: ACTIVE_STATUSES } }).populate('stockId', 'costingUnit').sort({ endTime: -1 });
     res.status(200).json(runs);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -133,6 +195,7 @@ exports.getRunHistoryByStock = async (req, res) => {
     }).sort({ endTime: -1 });
     res.status(200).json(runs);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -146,6 +209,7 @@ exports.getRunHistoryByProduct = async (req, res) => {
     }).sort({ endTime: -1 });
     res.status(200).json(runs);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -153,10 +217,19 @@ exports.getRunHistoryByProduct = async (req, res) => {
 exports.completeRun = async (req, res) => {
   try {
     const { 
-      actualRawConsumed, actualRollsConsumed, readyProductType, packetSizeGrams, 
-      readyWeightKg, wastageWeightKg, wastageReason, operatorName, notes 
+      actualRawConsumed: rawInput, actualRollsConsumed: rollInput, readyProductType, packetSizeGrams,
+      readyWeightKg: readyInput, wastageWeightKg, wastageReason, operatorName, notes
     } = req.body;
     
+    const actualRawConsumed = Number(rawInput);
+    const readyWeightKg = Number(readyInput);
+    const actualRollsConsumed = Number(rollInput);
+    if (!validKg(actualRawConsumed) || actualRawConsumed <= 0 || !validKg(readyWeightKg) ||
+        readyWeightKg > actualRawConsumed || !Number.isSafeInteger(actualRollsConsumed) ||
+        actualRollsConsumed < 0 || !String(readyProductType || '').trim()) {
+      return res.status(400).json({ message: 'Enter valid raw and ready weights in whole grams and a whole roll count' });
+    }
+
     const run = await MachineRun.findById(req.params.id);
     if (!run) return res.status(404).json({ message: 'Run not found' });
     if (!ACTIVE_STATUSES.includes(run.status)) return res.status(400).json({ message: 'Run is not active' });
@@ -169,10 +242,11 @@ exports.completeRun = async (req, res) => {
     if (loss.error) return res.status(400).json({ message: loss.error });
 
     // Check rolls across all batches of this product
-    const targetStocks = await Stock.find({
-      productName: new RegExp(`^${(run.productName || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-      packagingGodownQuantity: { $gt: 0 }
-    });
+    const targetStocks = await Stock.find({ productName: stockProduct(run.productName) }).sort({ createdAt: 1 });
+    const allocatedIds = (run.batchAllocations || []).map(a => String(a.stockId));
+    if (allocatedIds.some(id => !targetStocks.some(stock => String(stock._id) === id))) {
+      return res.status(409).json({ message: 'A reserved raw batch is missing or has changed product' });
+    }
     const totalRolls = targetStocks.reduce((a, s) => a + (Number(s.packagingRollQuantity) || 0), 0);
     const activeProductRuns = await MachineRun.find({
       productName: new RegExp(`^${(run.productName || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
@@ -181,7 +255,7 @@ exports.completeRun = async (req, res) => {
     });
     const onOthers = activeProductRuns.reduce((a, r) => a + (r.mountedRolls ? r.mountedRolls.length : 0), 0);
     const rollsAvailable = Math.max(0, totalRolls - onOthers);
-    if (Number(actualRollsConsumed) > rollsAvailable && rollsAvailable > 0) {
+    if (actualRollsConsumed > rollsAvailable) {
       return res.status(400).json({ message: `Only ${rollsAvailable} rolls are available for ${run.productName}. You cannot use more.` });
     }
 
@@ -189,77 +263,21 @@ exports.completeRun = async (req, res) => {
 
     const stock = await Stock.findById(run.stockId);
     const unit = req.body.costingUnit || stock?.costingUnit || run.costingUnit || 'theli';
-    const isKg = (unit === 'kg');
-
-    // Look up Product Setting for packet size and packets per KG
-    const setting = await findSetting(readyProductType || run.productName, packetSizeGrams);
-    const pSize = Number(packetSizeGrams) || (setting && setting.packetSizeGrams) || 200;
-    const ppk = (setting && setting.packetsPerKg) || (pSize > 0 ? 1000 / pSize : 5);
-
-    // Calculate packets: use provided totalReadyPackets if > 0, otherwise calculate from weight and packetsPerKg
-    const totalReadyPackets = (req.body.totalReadyPackets !== undefined && req.body.totalReadyPackets !== null && req.body.totalReadyPackets !== '' && Number(req.body.totalReadyPackets) > 0)
-      ? Number(req.body.totalReadyPackets)
-      : Math.floor(readyWeightKg * ppk);
-    
-    // Deduct actuals from godown, release reservations
-    if (run.batchAllocations && run.batchAllocations.length > 0) {
-      // 1. Release all planned reservations
-      for (const alloc of run.batchAllocations) {
-        const s = await Stock.findById(alloc.stockId);
-        if (s) {
-          s.packagingGodownReservedQuantity = Math.max(0, (s.packagingGodownReservedQuantity || 0) - alloc.quantity);
-          await s.save();
-        }
-      }
-      // 2. Deduct actual raw consumed across batches via FIFO
-      let remainingRaw = actualRawConsumed;
-      for (const alloc of run.batchAllocations) {
-        const s = await Stock.findById(alloc.stockId);
-        if (s) {
-          const deduct = Math.min(s.packagingGodownQuantity, remainingRaw);
-          s.packagingGodownQuantity -= deduct;
-          s.packagingGodownConsumedQuantity = (s.packagingGodownConsumedQuantity || 0) + deduct;
-          remainingRaw -= deduct;
-          await s.save();
-          if (remainingRaw <= 0) break;
-        }
-      }
-      if (remainingRaw > 0) {
-        // If consumed more than planned, take from other batches of this product
-        const moreStocks = await Stock.find({
-          productName: new RegExp(`^${(run.productName || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-          packagingGodownQuantity: { $gt: 0 }
-        }).sort({ createdAt: 1 });
-        for (const s of moreStocks) {
-          const deduct = Math.min(s.packagingGodownQuantity, remainingRaw);
-          s.packagingGodownQuantity -= deduct;
-          s.packagingGodownConsumedQuantity = (s.packagingGodownConsumedQuantity || 0) + deduct;
-          remainingRaw -= deduct;
-          await s.save();
-          if (remainingRaw <= 0) break;
-        }
-      }
-      // 3. Deduct rolls consumed
-      let remainingRolls = actualRollsConsumed;
-      for (const alloc of run.batchAllocations) {
-        const s = await Stock.findById(alloc.stockId);
-        if (s && s.packagingRollQuantity > 0) {
-          const rDeduct = Math.min(s.packagingRollQuantity, remainingRolls);
-          s.packagingRollQuantity -= rDeduct;
-          s.packagingRollConsumedQuantity = (s.packagingRollConsumedQuantity || 0) + rDeduct;
-          remainingRolls -= rDeduct;
-          await s.save();
-          if (remainingRolls <= 0) break;
-        }
-      }
-    } else if (stock) {
-      stock.packagingGodownQuantity -= actualRawConsumed;
-      stock.packagingGodownReservedQuantity = Math.max(0, (stock.packagingGodownReservedQuantity || 0) - run.plannedRawQuantity);
-      stock.packagingGodownConsumedQuantity = (stock.packagingGodownConsumedQuantity || 0) + actualRawConsumed;
-      stock.packagingRollQuantity -= actualRollsConsumed;
-      stock.packagingRollConsumedQuantity = (stock.packagingRollConsumedQuantity || 0) + actualRollsConsumed;
-      await stock.save();
+    if (!['theli', 'kg', 'gram'].includes(unit)) return res.status(400).json({ message: 'Invalid production unit' });
+    const setting = await findSetting(readyProductType, packetSizeGrams);
+    const pSize = Number(packetSizeGrams) || Number(setting?.packetSizeGrams) || 200;
+    if (!Number.isFinite(pSize) || pSize < 1) return res.status(400).json({ message: 'Enter a valid packet size' });
+    const ppk = 1000 / pSize;
+    const expectedPackets = Math.floor((readyWeightKg * 1000 + 1e-8) / pSize);
+    const totalReadyPackets = unit === 'theli' ? Number(req.body.totalReadyPackets ?? expectedPackets) : 0;
+    if (!Number.isSafeInteger(totalReadyPackets) || totalReadyPackets < 0 ||
+        (unit === 'theli' && (totalReadyPackets !== expectedPackets || Math.abs(totalReadyPackets * pSize - readyWeightKg * 1000) > 1e-7))) {
+      return res.status(400).json({ message: 'Ready weight must equal the whole packet count multiplied by packet size. Use bulk mode for loose stock.' });
     }
+
+    const consumed = await consumeForRun(run, targetStocks, actualRawConsumed, actualRollsConsumed, true);
+    if (!consumed) return res.status(409).json({ message: 'Insufficient unreserved raw material or rolls for this run' });
+    run.consumedAllocations = consumed;
 
     run.actualRawConsumed = actualRawConsumed;
     run.actualRollsConsumed = actualRollsConsumed;
@@ -271,7 +289,7 @@ exports.completeRun = async (req, res) => {
     run.wastageWeightKg = loss.split.wastageQty;
     run.differenceWeightKg = loss.split.differenceQty;
     run.wastageReason = splitSummary(loss.split, 'KG');
-    run.operatorName = operatorName;
+    run.operatorName = operatorName || run.operatorName;
     run.notes = notes;
     run.costingUnit = unit;
     run.status = 'COMPLETED';
@@ -279,24 +297,8 @@ exports.completeRun = async (req, res) => {
     await run.save();
     await syncProductionLoss(run);
 
-    // Calculate raw rate: use weighted average if multiple batches were allocated
-    let rawRate = stock ? stock.purchaseRate : 0;
-    if (run.batchAllocations && run.batchAllocations.length > 0) {
-      const totalRawAlloc = run.batchAllocations.reduce((a, b) => a + (Number(b.quantity) || 0), 0);
-      if (totalRawAlloc > 0) {
-        const totalRawSpend = run.batchAllocations.reduce((a, b) => a + (Number(b.quantity) || 0) * (Number(b.purchaseRate) || 0), 0);
-        rawRate = Number((totalRawSpend / totalRawAlloc).toFixed(2));
-      }
-    }
-
-    // Create Ready Stock, costed from this batch's purchase (rate, packaging, transport) and the product's settings
-    const { costing, costPerPacket, costPerKg, costPerGram } = calcTheliCost({
-      purchaseRate: rawRate,
-      batchCosts: await batchCostsOf(stock),
-      packetSizeGrams: pSize,
-      rawConsumedKg: actualRawConsumed,
-      totalPackets: totalReadyPackets,
-      setting
+    const { costing, costPerPacket, costPerKg, costPerGram } = await costForAllocations(consumed, {
+      packetSizeGrams: pSize, rawConsumedKg: actualRawConsumed, readyWeightKg, totalPackets: totalReadyPackets, setting
     });
 
     let finalCostPerKg = costPerKg;
@@ -306,8 +308,9 @@ exports.completeRun = async (req, res) => {
     // If user explicitly picked or customized the cost in Finish Machine modal:
     if (req.body.selectedCostPerKg !== undefined && req.body.selectedCostPerKg !== null && req.body.selectedCostPerKg !== '') {
       finalCostPerKg = Number(req.body.selectedCostPerKg);
-      finalCostPerGram = Number((finalCostPerKg / 1000).toFixed(4));
-      finalCostPerPacket = ppk > 0 ? Number((finalCostPerKg / ppk).toFixed(2)) : Number(((finalCostPerKg * pSize) / 1000).toFixed(2));
+      if (!Number.isFinite(finalCostPerKg) || finalCostPerKg <= 0) return res.status(400).json({ message: 'Enter a positive ready-stock cost per KG' });
+      finalCostPerGram = finalCostPerKg / 1000;
+      finalCostPerPacket = finalCostPerKg / ppk;
       if (costing) {
         costing.costPerKg = finalCostPerKg;
         costing.costPerPacket = finalCostPerPacket;
@@ -321,23 +324,25 @@ exports.completeRun = async (req, res) => {
       packetSizeGrams: Number(pSize),
       totalPackets: totalReadyPackets,
       totalWeightKg: readyWeightKg,
-      productionBatchId: `PB-${Date.now()}`,
+      productionBatchId: `PB-${run._id}`,
       machineRunId: run._id,
       stockBatchId: run.stockBatchId,
       costPerPacket: finalCostPerPacket,
       costPerKg: finalCostPerKg,
       costPerGram: finalCostPerGram,
+      selectedCostPerKg: req.body.selectedCostPerKg === '' ? undefined : req.body.selectedCostPerKg,
       costing,
       costingUnit: unit,
       availablePackets: totalReadyPackets,
       availableWeightKg: readyWeightKg,
-      operatorName,
+      operatorName: run.operatorName,
       productionDate: Date.now()
     });
     await readyStock.save();
 
     res.status(200).json({ run, readyStock });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -371,6 +376,7 @@ exports.cancelRun = async (req, res) => {
 
     res.status(200).json(run);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -384,9 +390,10 @@ exports.mountRoll = async (req, res) => {
     if (run.status !== 'RUNNING') return res.status(400).json({ message: 'Resume the machine before loading a new roll' });
 
     const targetStocks = await Stock.find({
-      productName: new RegExp(`^${(run.productName || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-      packagingGodownQuantity: { $gt: 0 }
-    });
+      productName: stockProduct(run.productName),
+      packagingRollQuantity: { $gt: 0 }
+    }).sort({ _id: 1 });
+    if (targetStocks.length) await Stock.updateOne({ _id: targetStocks[0]._id }, { $inc: { __v: 1 } });
     const totalRolls = targetStocks.reduce((a, s) => a + (Number(s.packagingRollQuantity) || 0), 0);
     const activeRuns = await MachineRun.find({
       productName: new RegExp(`^${(run.productName || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
@@ -397,7 +404,7 @@ exports.mountRoll = async (req, res) => {
       totalMounted += (r.mountedRolls ? r.mountedRolls.length : 0);
     });
 
-    if (totalMounted >= totalRolls && totalRolls > 0) {
+    if (totalMounted >= totalRolls) {
       return res.status(400).json({ message: `Cannot add roll. Only ${totalRolls} rolls are available in Godown for ${run.productName}.` });
     }
     
@@ -407,6 +414,7 @@ exports.mountRoll = async (req, res) => {
     await run.save();
     res.json({ message: 'Roll mounted successfully', run });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 };
@@ -424,42 +432,43 @@ exports.updateRun = async (req, res) => {
     const pkts = actualPackets !== undefined ? Number(actualPackets) : run.totalReadyPackets;
     const rolls = actualRollsConsumed !== undefined ? Number(actualRollsConsumed) : run.actualRollsConsumed;
 
-    if (run.status === 'COMPLETED') {
-      const Stock = require('../models/Stock');
-      const stock = await Stock.findById(run.stockId);
-      if (stock) {
-        const rawDiff = rawKg - (run.actualRawConsumed || 0);
-        stock.packagingGodownQuantity -= rawDiff;
-        stock.packagingGodownConsumedQuantity = (stock.packagingGodownConsumedQuantity || 0) + rawDiff;
-
-        if (actualRollsConsumed !== undefined) {
-          const rollDiff = rolls - (run.actualRollsConsumed || 0);
-          stock.packagingRollQuantity -= rollDiff;
-          stock.packagingRollConsumedQuantity = (stock.packagingRollConsumedQuantity || 0) + rollDiff;
-        }
-
-        await stock.save();
-      }
-
-      // Also update ReadyStock corresponding to this run
-      const ReadyStock = require('../models/ReadyStock');
-      const rs = await ReadyStock.findOne({ machineRunId: run._id });
-      if (rs) {
-        const weightDiff = readyKg - (run.readyWeightKg || 0);
-        const packetDiff = pkts - (run.totalReadyPackets || 0);
-        rs.totalWeightKg = Math.max(0, Number(((rs.totalWeightKg || 0) + weightDiff).toFixed(2)));
-        rs.availableWeightKg = Math.max(0, Number(((rs.availableWeightKg || 0) + weightDiff).toFixed(2)));
-        rs.totalPackets = Math.max(0, (rs.totalPackets || 0) + packetDiff);
-        rs.availablePackets = Math.max(0, (rs.availablePackets || 0) + packetDiff);
-        await rs.save();
-      }
+    if (run.status !== 'COMPLETED') return res.status(409).json({ message: 'Only completed runs can be edited' });
+    if (!validKg(rawKg) || rawKg <= 0 || !validKg(readyKg) || readyKg > rawKg || !Number.isSafeInteger(rolls) || rolls < 0) {
+      return res.status(400).json({ message: 'Enter valid raw and ready weights and a whole roll count' });
     }
+    const bulk = run.costingUnit !== 'theli';
+    if (!bulk && (!Number.isSafeInteger(pkts) || pkts < 0 || Math.abs(pkts * run.packetSizeGrams - readyKg * 1000) > 1e-7)) {
+      return res.status(400).json({ message: 'Ready weight must match the whole packet count' });
+    }
+    const rs = await ReadyStock.findOne({ machineRunId: run._id });
+    if (!rs) return res.status(409).json({ message: 'Ready stock for this run is missing' });
+    const weightDiff = readyKg - run.readyWeightKg;
+    const packetDiff = bulk ? 0 : pkts - run.totalReadyPackets;
+    if (rs.availableWeightKg + weightDiff < -1e-8 || rs.availablePackets + packetDiff < 0) {
+      return res.status(409).json({ message: 'The revised quantity is below stock already used, lost or sent' });
+    }
+    if (rawKg !== run.actualRawConsumed || rolls !== run.actualRollsConsumed) {
+      if (!await restoreConsumed(run)) return res.status(409).json({ message: 'Reconcile this older run before changing raw or roll consumption' });
+      const targetStocks = await Stock.find({ productName: stockProduct(run.productName) }).sort({ createdAt: 1 });
+      const otherRuns = await MachineRun.find({ productName: stockProduct(run.productName), status: { $in: ACTIVE_STATUSES } });
+      const freeRolls = targetStocks.reduce((sum, stock) => sum + stock.packagingRollQuantity, 0) -
+        otherRuns.reduce((sum, other) => sum + (other.mountedRolls?.length || 0), 0);
+      if (rolls > freeRolls) return res.status(409).json({ message: 'Insufficient unreserved packing rolls' });
+      const consumed = await consumeForRun(run, targetStocks, rawKg, rolls, false);
+      if (!consumed) return res.status(409).json({ message: 'Insufficient unreserved raw material or rolls' });
+      run.consumedAllocations = consumed;
+    }
+    rs.totalWeightKg = readyKg;
+    rs.availableWeightKg = Math.max(0, roundKg(rs.availableWeightKg + weightDiff));
+    rs.totalPackets += packetDiff;
+    rs.availablePackets += packetDiff;
+    await rs.save();
 
     run.actualRawConsumed = rawKg;
     run.actualReadyWeight = readyKg;
     run.readyWeightKg = readyKg;
     run.actualPackets = pkts;
-    run.totalReadyPackets = pkts;
+    run.totalReadyPackets = bulk ? run.totalReadyPackets : pkts;
     if (actualRollsConsumed !== undefined) {
       run.actualRollsConsumed = rolls;
     }
@@ -473,9 +482,11 @@ exports.updateRun = async (req, res) => {
       run.wastageReason = splitSummary(run.productionLoss, 'KG');
     }
     await run.save();
+    await recalcReadyStock(rs);
     await syncProductionLoss(run);
     res.json(run);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -506,35 +517,22 @@ exports.deleteRun = async (req, res) => {
         }
     }
 
-    if(run.status === 'COMPLETED') {
-        const Stock = require('../models/Stock');
-        if (run.batchAllocations && run.batchAllocations.length > 0) {
-          for (const alloc of run.batchAllocations) {
-            const s = await Stock.findById(alloc.stockId);
-            if (s) {
-              s.packagingGodownQuantity += (alloc.quantity || 0);
-              s.packagingGodownConsumedQuantity = Math.max(0, (s.packagingGodownConsumedQuantity || 0) - (alloc.quantity || 0));
-              await s.save();
-            }
-          }
-        } else {
-          const stock = await Stock.findById(run.stockId);
-          if(stock) {
-              stock.packagingGodownQuantity += (run.actualRawConsumed || 0);
-              stock.packagingGodownConsumedQuantity = Math.max(0, (stock.packagingGodownConsumedQuantity || 0) - (run.actualRawConsumed || 0));
-              stock.packagingRollQuantity += (run.actualRollsConsumed || 0);
-              stock.packagingRollConsumedQuantity = Math.max(0, (stock.packagingRollConsumedQuantity || 0) - (run.actualRollsConsumed || 0));
-              await stock.save();
-          }
-        }
-        const ReadyStock = require('../models/ReadyStock');
-        await ReadyStock.deleteMany({ machineRunId: run._id });
+    if (run.status === 'COMPLETED') {
+      const readyBatches = await ReadyStock.find({ machineRunId: run._id });
+      const ids = readyBatches.map(batch => batch._id);
+      if (await PackagingDispatch.exists({ readyStockId: { $in: ids } }) ||
+          await Sale.exists({ items: { $elemMatch: { inventorySourceId: { $in: ids }, inventoryType: 'ReadyStock' } } })) {
+        return res.status(409).json({ message: 'Reverse linked dispatches and sales before deleting the run' });
+      }
+      if (!await restoreConsumed(run)) return res.status(409).json({ message: 'Reconcile this older run before deleting it' });
+      await ReadyStock.deleteMany({ _id: { $in: ids } });
     }
-    
+
     await MachineRun.findByIdAndDelete(id);
     await removeLoss(run._id);
     res.json({ message: 'Run deleted' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -552,6 +550,7 @@ exports.pauseRun = async (req, res) => {
     await run.save();
     res.json(run);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };
@@ -567,6 +566,7 @@ exports.resumeRun = async (req, res) => {
     await run.save();
     res.json(run);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: error.message });
   }
 };

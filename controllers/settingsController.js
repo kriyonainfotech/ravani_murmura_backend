@@ -26,10 +26,9 @@ exports.addProduct = async (req, res) => {
       return res.status(400).json({ message: 'Product name is required' });
     }
     const cleanName = productName.trim();
-    const grams = Number(packetSizeGrams) || 1000;
-    const ppk = req.body.packetsPerKg != null && req.body.packetsPerKg !== ''
-      ? Number(req.body.packetsPerKg)
-      : (grams > 0 ? Number((1000 / grams).toFixed(2)) : 1);
+    const grams = Number(packetSizeGrams);
+    if (!Number.isSafeInteger(grams) || grams <= 0) return res.status(400).json({ message: 'Enter a positive packet weight in whole GM' });
+    const ppk = 1000 / grams;
 
     let existing = await ProductSetting.findOne({
       productName: { $regex: new RegExp(`^${cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
@@ -71,13 +70,12 @@ exports.updateProduct = async (req, res) => {
     const updates = { ...req.body };
     if (updates.productName) updates.productName = updates.productName.trim();
     if (updates.packetSizeGrams != null) {
-      const grams = Number(updates.packetSizeGrams) || 1000;
+      const grams = Number(updates.packetSizeGrams);
+      if (!Number.isSafeInteger(grams) || grams <= 0) return res.status(400).json({ message: 'Enter a positive packet weight in whole GM' });
       updates.packetSizeGrams = grams;
-      if (updates.packetsPerKg == null) {
-        updates.packetsPerKg = grams > 0 ? Number((1000 / grams).toFixed(2)) : 1;
-      }
-    }
-    const updated = await ProductSetting.findByIdAndUpdate(req.params.id, updates, { new: true });
+      updates.packetsPerKg = 1000 / grams;
+    } else delete updates.packetsPerKg;
+    const updated = await ProductSetting.findByIdAndUpdate(req.params.id, updates, { new: true, runValidators: true });
     if (updated) await recalcProduct(updated.productName);
     res.status(200).json(updated);
   } catch (error) {

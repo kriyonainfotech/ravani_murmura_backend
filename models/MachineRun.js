@@ -41,6 +41,16 @@ const machineRunSchema = new mongoose.Schema({
     quantity: { type: Number },
     purchaseRate: { type: Number }
   }],
+  consumedAllocations: {
+    type: [{
+      stockId: { type: mongoose.Schema.Types.ObjectId, ref: 'Stock' },
+      batchId: String,
+      quantity: Number,
+      rolls: Number,
+      purchaseRate: Number
+    }],
+    default: undefined
+  },
   startTime: { type: Date, default: Date.now },
   endTime: { type: Date }
 }, { timestamps: true });

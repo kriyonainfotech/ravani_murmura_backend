@@ -1,4 +1,6 @@
 const Driver = require('../models/Driver');
+const Expense = require('../models/Expense');
+const { ACCOUNTS, fundsError, nextExpenseId, round2 } = require('../utils/finance');
 const Purchase = require('../models/Purchase');
 const PackagingRequest = require('../models/PackagingRequest');
 const PackagingDispatch = require('../models/PackagingDispatch');
@@ -130,6 +132,7 @@ exports.getDrivers = async (req, res) => {
 
     res.status(200).json(driverSummaries);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error fetching drivers', error: error.message });
   }
 };
@@ -334,6 +337,7 @@ exports.getDriverLedger = async (req, res) => {
       }
     });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error fetching driver ledger', error: error.message });
   }
 };
@@ -361,6 +365,7 @@ exports.createDriver = async (req, res) => {
     const savedDriver = await newDriver.save();
     res.status(201).json(savedDriver);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error creating driver', error: error.message });
   }
 };
@@ -382,6 +387,7 @@ exports.updateDriver = async (req, res) => {
     }
     res.status(200).json(updated);
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error updating driver', error: error.message });
   }
 };
@@ -396,6 +402,7 @@ exports.deleteDriver = async (req, res) => {
     }
     res.status(200).json({ message: 'Driver deleted successfully' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error deleting driver', error: error.message });
   }
 };
@@ -405,8 +412,8 @@ exports.addAdvance = async (req, res) => {
   try {
     const { id } = req.params;
     const { amount, date, paymentMode, paidFrom, reference, notes } = req.body;
-    const numAmount = Number(amount);
-    if (!numAmount || numAmount <= 0) {
+    const numAmount = round2(amount);
+    if (!Number.isFinite(numAmount) || numAmount <= 0) {
       return res.status(400).json({ message: 'Valid advance amount is required' });
     }
 
@@ -415,11 +422,28 @@ exports.addAdvance = async (req, res) => {
       return res.status(404).json({ message: 'Driver not found' });
     }
 
+    const account = !paidFrom || paidFrom === 'Cash in Hand' ? 'Cash' : paidFrom;
+    if (!ACCOUNTS.includes(account)) return res.status(400).json({ message: 'Select a Finance account' });
+    const insufficient = await fundsError(account, numAmount);
+    if (insufficient) return res.status(400).json({ message: insufficient });
+    const expenseId = await nextExpenseId();
+    await Expense.create({
+      expenseId,
+      expenseDate: date || new Date(),
+      amount: numAmount,
+      paidFrom: account,
+      category: 'Transport',
+      paidTo: driver.name,
+      description: 'Driver advance',
+      reference,
+      createdBy: req.user?.name || 'Admin'
+    });
     const newAdvance = {
       amount: numAmount,
       date: date ? new Date(date) : new Date(),
       paymentMode: paymentMode || 'Cash',
-      paidFrom: paidFrom || 'Cash in Hand',
+      paidFrom: account,
+      linkedExpenseId: expenseId,
       reference: reference || '',
       notes: notes || '',
       givenBy: req.user?.name || 'Super Admin',
@@ -431,6 +455,7 @@ exports.addAdvance = async (req, res) => {
 
     res.status(200).json({ message: 'Advance recorded successfully', driver });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error recording advance', error: error.message });
   }
 };
@@ -444,11 +469,15 @@ exports.deleteAdvance = async (req, res) => {
       return res.status(404).json({ message: 'Driver not found' });
     }
 
-    driver.advances = driver.advances.filter(a => a._id.toString() !== advanceId);
+    const advance = driver.advances.id(advanceId);
+    if (!advance) return res.status(404).json({ message: 'Driver advance not found' });
+    if (advance.linkedExpenseId) await Expense.findOneAndDelete({ expenseId: advance.linkedExpenseId });
+    advance.deleteOne();
     await driver.save();
 
     res.status(200).json({ message: 'Advance removed successfully', driver });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error deleting advance', error: error.message });
   }
 };
@@ -666,6 +695,7 @@ exports.getAllDriverActivity = async (req, res) => {
       }
     });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error fetching driver activity', error: error.message });
   }
 };
@@ -758,6 +788,7 @@ exports.deleteTrip = async (req, res) => {
 
     res.status(200).json({ message: 'Fera entry removed successfully' });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     console.error('Error removing driver trip:', error);
     res.status(500).json({ message: 'Error removing trip entry', error: error.message });
   }

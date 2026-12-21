@@ -3,6 +3,7 @@ const cors = require('cors');
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 require('dotenv').config();
+mongoose.set('transactionAsyncLocalStorage', true);
 
 // Audit log on every model: must be registered before any model is required
 mongoose.plugin(require('./utils/auditPlugin'));

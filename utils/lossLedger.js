@@ -43,14 +43,17 @@ const DEFAULT_LIMITS = {
   PURCHASE_RECEIVE: { wastageQty: 5, differenceQty: 5 },
   GODOWN_TRANSFER: { wastageQty: 2, differenceQty: 2, rollWastageQty: 1, rollDifferenceQty: 1 },
   MACHINE_PRODUCTION: { wastageQty: 10, differenceQty: 5 },
-  DISPATCH: { wastageQty: 2, differenceQty: 1 },
-  STORE_RECEIVE: { wastageQty: 2, differenceQty: 1 }
+  DISPATCH: { wastageQty: 2, differenceQty: 1, bulkWastageQty: 0, bulkDifferenceQty: 0 },
+  STORE_RECEIVE: { wastageQty: 2, differenceQty: 1, bulkWastageQty: 0, bulkDifferenceQty: 0 }
 };
 const LIMIT_FIELDS = (k) => Object.keys(DEFAULT_LIMITS[k]);
 
 // Limit that applies to one entry (rolls use the roll limit of the stage)
 const limitFor = (limits, stage, unit) => {
   const l = limits[stage] || {};
+  if (unit === 'KG' && ['DISPATCH', 'STORE_RECEIVE'].includes(stage)) {
+    return { wastageQty: l.bulkWastageQty ?? 0, differenceQty: l.bulkDifferenceQty ?? 0 };
+  }
   if (unit === 'ROLL') return { wastageQty: l.rollWastageQty ?? 0, differenceQty: l.rollDifferenceQty ?? 0 };
   return { wastageQty: l.wastageQty ?? 0, differenceQty: l.differenceQty ?? 0 };
 };

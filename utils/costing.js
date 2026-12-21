@@ -32,13 +32,13 @@ const batchCostsOf = async (stock) => {
 // Cost per KG = raw rate (₹/KG) + packaging cost/KG + transport cost/KG + other cost/KG + wastage cost/KG.
 // Cost per Gram = Cost per KG / 1000.
 // Cost per Packet (Theli) = Cost per KG / packetsPerKg (or Cost per KG * (packetSizeGrams / 1000)).
-const calcTheliCost = ({ purchaseRate, batchCosts, packetSizeGrams, rawConsumedKg, totalPackets, setting }) => {
+const calcTheliCost = ({ purchaseRate, batchCosts, packetSizeGrams, rawConsumedKg, totalPackets, readyWeightKg, setting }) => {
   const s = setting || {};
   const b = batchCosts || {};
   const costingUnit = b.costingUnit || 'theli';
   const rate = Number(purchaseRate) || 0; // ₹ per KG
   const packetGrams = Number(packetSizeGrams) || 0;
-  const packetsPerKg = Number(s.packetsPerKg) || (packetGrams > 0 ? 1000 / packetGrams : 0);
+  const packetsPerKg = packetGrams > 0 ? 1000 / packetGrams : Number(s.packetsPerKg) || 0;
   
   const rawPackagingCost = Number(b.packagingCost) || 0;
   const rawTransportCost = Number(b.transportCost) || 0;
@@ -66,12 +66,12 @@ const calcTheliCost = ({ purchaseRate, batchCosts, packetSizeGrams, rawConsumedK
 
   // Raw material that went into machine but was lost
   let wastageCostPerKg = 0;
-  const readyWeightKg = (Number(totalPackets) || 0) * (packetGrams / 1000);
-  if (s.spreadWastage && readyWeightKg > 0 && Number(rawConsumedKg) > 0) {
+  const packedKg = readyWeightKg ?? (Number(totalPackets) || 0) * (packetGrams / 1000);
+  if (s.spreadWastage && packedKg > 0 && Number(rawConsumedKg) > 0) {
     const rawCostTotal = Number(rawConsumedKg) * rate;
-    const stdCostTotal = readyWeightKg * rate;
+    const stdCostTotal = packedKg * rate;
     if (rawCostTotal > stdCostTotal) {
-      wastageCostPerKg = (rawCostTotal - stdCostTotal) / readyWeightKg;
+      wastageCostPerKg = (rawCostTotal - stdCostTotal) / packedKg;
     }
   }
 
@@ -117,13 +117,50 @@ const calcTheliCost = ({ purchaseRate, batchCosts, packetSizeGrams, rawConsumedK
   };
 };
 
+const costForAllocations = async (allocations, { packetSizeGrams, rawConsumedKg, readyWeightKg, totalPackets, setting }) => {
+  const totals = { purchaseRate: 0, packagingCostPerKg: 0, transportCostPerKg: 0, otherCostPerKg: 0 };
+  for (const allocation of allocations) {
+    if (allocation.quantity <= 0) continue;
+    const stock = await Stock.findById(allocation.stockId);
+    const part = calcTheliCost({
+      purchaseRate: stock?.purchaseRate ?? allocation.purchaseRate,
+      batchCosts: await batchCostsOf(stock),
+      packetSizeGrams,
+      setting
+    }).costing;
+    for (const key of Object.keys(totals)) totals[key] += part[key] * allocation.quantity / rawConsumedKg;
+  }
+  return calcTheliCost({
+    purchaseRate: totals.purchaseRate,
+    batchCosts: {
+      costingUnit: 'kg',
+      packagingCost: totals.packagingCostPerKg,
+      transportCost: totals.transportCostPerKg,
+      otherCost: totals.otherCostPerKg
+    },
+    packetSizeGrams, rawConsumedKg, readyWeightKg, totalPackets, setting
+  });
+};
+
 // Work out the costing of one ready-stock batch from its raw batch, machine run and product setting
 const costForReadyStock = async (readyStock) => {
-  const [stock, run, setting] = await Promise.all([
-    readyStock.stockBatchId ? Stock.findOne({ batchId: readyStock.stockBatchId }) : null,
-    readyStock.machineRunId ? MachineRun.findById(readyStock.machineRunId) : null,
-    findSetting(readyStock.productType, readyStock.packetSizeGrams)
-  ]);
+  const run = readyStock.machineRunId ? await MachineRun.findById(readyStock.machineRunId) : null;
+  const setting = await findSetting(readyStock.productType, readyStock.packetSizeGrams);
+  const stock = run?.stockId ? await Stock.findById(run.stockId)
+    : readyStock.stockBatchId ? await Stock.findOne({ batchId: readyStock.stockBatchId }) : null;
+  const args = {
+    packetSizeGrams: readyStock.packetSizeGrams,
+    rawConsumedKg: run?.actualRawConsumed,
+    readyWeightKg: readyStock.totalWeightKg,
+    totalPackets: readyStock.totalPackets,
+    setting
+  };
+  if (run?.consumedAllocations?.length) {
+    return { ...await costForAllocations(run.consumedAllocations, args), setting, stock };
+  }
+  if ((run?.batchAllocations?.length > 1 || (!stock && readyStock.stockBatchId)) && readyStock.costing) {
+    return { costing: readyStock.costing, costPerKg: readyStock.costPerKg, costPerGram: readyStock.costPerGram, costPerPacket: readyStock.costPerPacket, setting, stock };
+  }
   const batchCosts = await batchCostsOf(stock);
   if (readyStock.costingUnit) {
     batchCosts.costingUnit = readyStock.costingUnit;
@@ -131,10 +168,7 @@ const costForReadyStock = async (readyStock) => {
   const result = calcTheliCost({
     purchaseRate: stock ? stock.purchaseRate : 0,
     batchCosts,
-    packetSizeGrams: readyStock.packetSizeGrams,
-    rawConsumedKg: run ? run.actualRawConsumed : 0,
-    totalPackets: readyStock.totalPackets,
-    setting
+    ...args
   });
   return { ...result, setting, stock };
 };
@@ -142,7 +176,13 @@ const costForReadyStock = async (readyStock) => {
 // Recalculate and save a ready-stock batch's cost; shop stock from it follows.
 // Sales already made keep the cost they were sold at.
 const recalcReadyStock = async (readyStock) => {
-  const { costing, costPerPacket, costPerKg, costPerGram } = await costForReadyStock(readyStock);
+  let { costing, costPerPacket, costPerKg, costPerGram } = await costForReadyStock(readyStock);
+  if (Number(readyStock.selectedCostPerKg) > 0) {
+    costPerKg = Number(readyStock.selectedCostPerKg);
+    costPerGram = costPerKg / 1000;
+    costPerPacket = costPerGram * readyStock.packetSizeGrams;
+    Object.assign(costing, { costPerKg, costPerGram, costPerPacket });
+  }
   readyStock.costing = costing;
   readyStock.costPerPacket = costPerPacket;
   readyStock.costPerKg = costPerKg;
@@ -162,11 +202,12 @@ const recalcReadyStock = async (readyStock) => {
 
 // Batches whose theli are still unsold (in packaging godown or at a shop)
 const unsoldReadyStockIds = async (filter = {}) => {
-  const inGodown = await ReadyStock.find({ ...filter, availablePackets: { $gt: 0 } }).select('_id');
-  const atShop = await ShopStock.find({ availablePackets: { $gt: 0 } }).distinct('readyStockId');
+  const available = { $or: [{ availablePackets: { $gt: 0 } }, { availableWeightKg: { $gt: 0 } }] };
+  const inGodown = await ReadyStock.find({ ...filter, ...available }).select('_id');
+  const atShop = await ShopStock.find(available).distinct('readyStockId');
   const ids = new Set(inGodown.map(r => String(r._id)));
   atShop.forEach(id => id && ids.add(String(id)));
   return ReadyStock.find({ ...filter, _id: { $in: [...ids] } });
 };
 
-module.exports = { findSetting, batchCostsOf, calcTheliCost, costForReadyStock, recalcReadyStock, unsoldReadyStockIds };
+module.exports = { findSetting, batchCostsOf, calcTheliCost, costForAllocations, costForReadyStock, recalcReadyStock, unsoldReadyStockIds };
