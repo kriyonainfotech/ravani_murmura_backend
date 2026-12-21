@@ -180,33 +180,132 @@ exports.receiveRequest = async (req, res) => {
 };
 exports.deleteRequest = async (req, res) => {
   try {
+    const MachineRun = require('../models/MachineRun');
+    const ReadyStock = require('../models/ReadyStock');
+    const PackagingDispatch = require('../models/PackagingDispatch');
+    const Sale = require('../models/Sale');
+    const roundKg = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+
     const request = await PackagingRequest.findById(req.params.id);
     if (!request) return res.status(404).json({ message: 'Request not found' });
 
-    const stock = await Stock.findById(request.stockId);
+    let stock = await Stock.findById(request.stockId);
     if (stock) {
       if (request.status === 'IN_TRANSIT') {
         if (stock.inTransitQuantity + 1e-8 < request.sentQuantity) {
           return res.status(409).json({ message: 'Reconcile the in-transit quantity before deleting this transfer' });
         }
-        stock.inTransitQuantity -= request.sentQuantity;
-        stock.remainingQuantity += request.sentQuantity;
+        stock.inTransitQuantity = roundKg(stock.inTransitQuantity - request.sentQuantity);
+        stock.remainingQuantity = roundKg(stock.remainingQuantity + request.sentQuantity);
+        await stock.save();
       } else {
         // If it was already received
         const usable = (request.receivedQuantity || 0) - (request.rawLoss?.wastageQty || 0);
         const rolls = (request.receivedPackagingRollQuantity || 0) - (request.rollLoss?.wastageQty || 0);
-        const activeRolls = await require('../models/MachineRun').find({
+        const activeOnProduct = await MachineRun.find({
           productName: stock.productName, status: { $in: ['RUNNING', 'PAUSED'] }
         });
-        if (stock.packagingGodownQuantity - stock.packagingGodownReservedQuantity + 1e-8 < usable ||
-            stock.packagingRollQuantity - activeRolls.reduce((sum, run) => sum + (run.mountedRolls?.length || 0), 0) < rolls) {
-          return res.status(409).json({ message: 'This transfer is already used or reserved by production' });
+        const mountedOnProduct = activeOnProduct.reduce((sum, run) => sum + (run.mountedRolls?.length || 0), 0);
+        const hasFree =
+          stock.packagingGodownQuantity - stock.packagingGodownReservedQuantity + 1e-8 >= usable &&
+          stock.packagingRollQuantity - mountedOnProduct >= rolls;
+
+        if (!hasFree) {
+          // Safe cascade: if linked machine runs have ZERO dispatches and ZERO sales, reverse them automatically
+          const linkedRuns = await MachineRun.find({
+            $or: [
+              { stockId: stock._id },
+              { 'batchAllocations.stockId': stock._id },
+              { 'consumedAllocations.stockId': stock._id }
+            ]
+          });
+          if (!linkedRuns.length) {
+            return res.status(409).json({ message: 'This transfer is already used or reserved by production' });
+          }
+
+          // Check every linked completed run for downstream dispatches or sales before modifying anything
+          const runReadyMap = new Map();
+          for (const run of linkedRuns) {
+            if (run.status === 'COMPLETED') {
+              if (!Array.isArray(run.consumedAllocations)) {
+                return res.status(409).json({ message: `Older machine run ${run.runId} must be reconciled before deleting this transfer` });
+              }
+              const readyBatches = await ReadyStock.find({ machineRunId: run._id });
+              const ids = readyBatches.map(b => b._id);
+              if (ids.length > 0) {
+                const existingDispatch = await PackagingDispatch.findOne({ readyStockId: { $in: ids } }).select('dispatchId').lean();
+                if (existingDispatch) {
+                  return res.status(409).json({
+                    message: `Cannot delete: challan ${existingDispatch.dispatchId} still exists for this batch. Delete it from Sales & Billing first.`
+                  });
+                }
+                const existingSale = await Sale.findOne({
+                  items: { $elemMatch: { inventorySourceId: { $in: ids }, inventoryType: 'ReadyStock' } }
+                }).select('saleId').lean();
+                if (existingSale) {
+                  return res.status(409).json({
+                    message: `Cannot delete: direct sale ${existingSale.saleId} exists for this batch. Delete that sale first.`
+                  });
+                }
+              }
+              runReadyMap.set(String(run._id), ids);
+            }
+          }
+
+          // Reverse linked runs inside this atomic transaction
+          for (const run of linkedRuns) {
+            if (['RUNNING', 'PAUSED'].includes(run.status)) {
+              if (run.batchAllocations && run.batchAllocations.length > 0) {
+                for (const alloc of run.batchAllocations) {
+                  const s = await Stock.findById(alloc.stockId);
+                  if (s) {
+                    s.packagingGodownReservedQuantity = roundKg(Math.max(0, (s.packagingGodownReservedQuantity || 0) - alloc.quantity));
+                    await s.save();
+                  }
+                }
+              } else {
+                const reservedStock = await Stock.findById(run.stockId);
+                if (reservedStock) {
+                  reservedStock.packagingGodownReservedQuantity = roundKg(Math.max(0, (reservedStock.packagingGodownReservedQuantity || 0) - (run.plannedRawQuantity || 0)));
+                  await reservedStock.save();
+                }
+              }
+            } else if (run.status === 'COMPLETED') {
+              for (const alloc of run.consumedAllocations || []) {
+                const s = await Stock.findById(alloc.stockId);
+                if (!s) {
+                  return res.status(409).json({ message: 'Source stock batch missing while reversing machine run' });
+                }
+                s.packagingGodownQuantity = roundKg(s.packagingGodownQuantity + (alloc.quantity || 0));
+                s.packagingGodownConsumedQuantity = roundKg(Math.max(0, (s.packagingGodownConsumedQuantity || 0) - (alloc.quantity || 0)));
+                s.packagingRollQuantity = (s.packagingRollQuantity || 0) + (alloc.rolls || 0);
+                s.packagingRollConsumedQuantity = Math.max(0, (s.packagingRollConsumedQuantity || 0) - (alloc.rolls || 0));
+                await s.save();
+              }
+              const ids = runReadyMap.get(String(run._id)) || [];
+              if (ids.length > 0) await ReadyStock.deleteMany({ _id: { $in: ids } });
+            }
+            await MachineRun.findByIdAndDelete(run._id);
+            await removeLoss(run._id);
+          }
+
+          // Re-read stock and remaining active runs on this product after reversal
+          stock = await Stock.findById(request.stockId);
+          const remainingActive = await MachineRun.find({
+            productName: stock.productName, status: { $in: ['RUNNING', 'PAUSED'] }
+          });
+          const remainingMounted = remainingActive.reduce((sum, r) => sum + (r.mountedRolls?.length || 0), 0);
+          if (stock.packagingGodownQuantity - stock.packagingGodownReservedQuantity + 1e-8 < usable ||
+              stock.packagingRollQuantity - remainingMounted < rolls) {
+            return res.status(409).json({ message: 'Insufficient godown stock or rolls left to reverse this transfer' });
+          }
         }
-        stock.packagingGodownQuantity -= usable;
-        stock.packagingRollQuantity -= rolls;
-        stock.remainingQuantity += request.sentQuantity;
+
+        stock.packagingGodownQuantity = roundKg(Math.max(0, stock.packagingGodownQuantity - usable));
+        stock.packagingRollQuantity = Math.max(0, stock.packagingRollQuantity - rolls);
+        stock.remainingQuantity = roundKg(stock.remainingQuantity + request.sentQuantity);
+        await stock.save();
       }
-      await stock.save();
     }
 
     await PackagingRequest.findByIdAndDelete(req.params.id);
