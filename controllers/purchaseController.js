@@ -2,6 +2,7 @@ const Purchase = require('../models/Purchase');
 const Stock = require('../models/Stock');
 const ReadyStock = require('../models/ReadyStock');
 const { hasStockUsage } = require('../utils/stockUsage');
+const { cascadeDeleteStockBatch } = require('../utils/cascadeDelete');
 const { recalcReadyStock } = require('../utils/costing');
 const { buildSplit, resplit, splitSummary, recordLoss, removeLoss } = require('../utils/lossLedger');
 const Expense = require('../models/Expense');
@@ -215,7 +216,7 @@ exports.addPurchase = async (req, res) => {
   }
 };
 
-// Delete a purchase
+// Delete a purchase (safely cascades linked unsold stock batch & downstream records)
 exports.deletePurchase = async (req, res) => {
   try {
     const { id } = req.params;
@@ -223,13 +224,12 @@ exports.deletePurchase = async (req, res) => {
     if (!deletedPurchase) {
       return res.status(404).json({ message: 'Purchase not found' });
     }
-    if (await hasStockUsage(await Stock.findOne({ purchaseId: deletedPurchase._id }))) {
-      return res.status(409).json({ message: 'Reverse linked transfers and production before deleting this purchase' });
+    const linkedStock = await Stock.findOne({ purchaseId: deletedPurchase._id });
+    if (linkedStock) {
+      const result = await cascadeDeleteStockBatch(linkedStock);
+      if (result.error) return res.status(409).json({ message: result.error });
     }
     await Purchase.findByIdAndDelete(id);
-
-    // Delete the corresponding stock batch created specifically for this purchase
-    await Stock.findOneAndDelete({ purchaseId: deletedPurchase._id });
     await removeLoss(id);
     await Expense.deleteMany({ purchase: id });
 

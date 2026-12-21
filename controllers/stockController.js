@@ -1,5 +1,6 @@
 const Stock = require('../models/Stock');
 const { hasStockUsage } = require('../utils/stockUsage');
+const { cascadeDeleteStockBatch } = require('../utils/cascadeDelete');
 const ReadyStock = require('../models/ReadyStock');
 const { costForReadyStock } = require('../utils/costing');
 
@@ -53,7 +54,7 @@ exports.updateStock = async (req, res) => {
   }
 };
 
-// Delete stock batch
+// Delete stock batch (safely cascades unsold downstream transfers, runs, ready stock & challans)
 exports.deleteStock = async (req, res) => {
   try {
     const { id } = req.params;
@@ -61,10 +62,11 @@ exports.deleteStock = async (req, res) => {
     if (!deletedStock) {
       return res.status(404).json({ message: 'Stock batch not found' });
     }
-    if (await hasStockUsage(deletedStock)) return res.status(409).json({ message: 'Reverse linked transfers and runs before deleting this stock batch' });
-    await Stock.findByIdAndDelete(id);
-    res.status(200).json({ message: 'Stock batch deleted successfully' });
+    const result = await cascadeDeleteStockBatch(deletedStock);
+    if (result.error) return res.status(409).json({ message: result.error });
+    res.status(200).json({ message: 'Stock batch deleted successfully', deleted: result.deleted });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     res.status(500).json({ message: 'Error deleting stock batch', error: error.message });
   }
 };

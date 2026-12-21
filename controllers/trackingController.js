@@ -1,5 +1,6 @@
 const Stock = require('../models/Stock');
 const { hasStockUsage } = require('../utils/stockUsage');
+const { cascadeDeleteStockBatch } = require('../utils/cascadeDelete');
 const PackagingRequest = require('../models/PackagingRequest');
 const MachineRun = require('../models/MachineRun');
 const ReadyStock = require('../models/ReadyStock');
@@ -210,12 +211,13 @@ exports.deleteBatch = async (req, res) => {
   try {
     const { batchId } = req.params;
     const stock = await Stock.findOne({ batchId });
-    if (!stock) return res.status(404).json({ message: 'Stock batch not found' });
-    if (await hasStockUsage(stock)) return res.status(409).json({ message: 'Reverse linked transfers and runs before deleting this stock batch' });
-    await stock.deleteOne();
-    // Note: We are just deleting the stock, keeping purchase history intact
-    res.json({ success: true, message: 'Batch deleted successfully' });
+    if (!stock) return res.status(404).json({ success: false, message: 'Stock batch not found' });
+    const result = await cascadeDeleteStockBatch(stock);
+    if (result.error) return res.status(409).json({ success: false, message: result.error });
+    // Note: We are just deleting the stock & its unsold downstream records, keeping purchase history intact
+    res.json({ success: true, message: 'Batch deleted successfully', deleted: result.deleted });
   } catch (error) {
+    if (error.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) throw error;
     console.error('Delete Batch Error:', error);
     res.status(500).json({ success: false, message: 'Failed to delete batch' });
   }
